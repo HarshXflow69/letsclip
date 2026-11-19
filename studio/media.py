@@ -307,10 +307,12 @@ def probe(path: Path) -> dict:
     return {"width": w, "height": h, "duration": float(data["format"]["duration"])}
 
 
-def extract_audio(src: Path, wav: Path):
+def extract_audio(src: Path, wav: Path, *, start=0.0, end=None):
     # first_pts=0 pads any gap before the audio starts, so second 0 of the wav is second 0 of the file
     # -t: never more audio than the longest video allowed, whatever the file claims about itself
-    run(["ffmpeg", "-y", "-v", "error", "-i", str(src), "-vn", "-ac", "1", "-ar", "16000", "-t", str(int(config.MAX_VIDEO_HOURS * 3600) + 60),
+    seek = ["-ss", str(start)] if start else []
+    duration = end - start if end is not None else int(config.MAX_VIDEO_HOURS * 3600) + 60
+    run(["ffmpeg", "-y", "-v", "error", *seek, "-i", str(src), "-vn", "-ac", "1", "-ar", "16000", "-t", str(duration),
          "-af", "aresample=async=1:first_pts=0", "-c:a", "pcm_s16le", str(wav)])
 
 

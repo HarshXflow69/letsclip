@@ -3,15 +3,17 @@ import collections
 import json
 import re
 import socket
+import shutil
 import ssl
 import subprocess
+import tempfile
 import threading
 import time
 from pathlib import Path
 
 import numpy as np
 
-from . import alerts, auth, brain, config, creators, ctx, facecam, games, jobs, load, media, transcribe, usage
+from . import adbreak, alerts, auth, brain, config, creators, ctx, facecam, games, jobs, load, media, transcribe, usage
 
 # ":username!user@host PRIVMSG #channel :the message"
 _NICK = re.compile(r"(?m)^:([A-Za-z0-9_]{2,25})!")
@@ -62,11 +64,14 @@ class _Quiet:
     def error(self, m): pass
 
 
-def resolve(url: str) -> dict:
+def resolve(url: str, height=720) -> dict:
     """Ask yt-dlp for the stream's playable address. Raises NotLive if the channel is offline."""
     import yt_dlp
     opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "logger": _Quiet(),
+            "socket_timeout": 10, "retries": 2,
             "format": "b[height<=720]/bv*[height<=720]+ba/b"}
+    if height == 1080:
+        opts["format"] = "bv*[height<=1080]+ba/b[height<=1080]/b"
     if media.is_youtube(url) and media.youtube_paused():
         raise NotLive(media.YT_BLOCKED)
     try:
@@ -109,6 +114,10 @@ class Session:
     def __init__(self, job, settings):
         self.job, self.settings = job, settings
         self.dir = Path(job["dir"])
+        self.keep_recording = job.get("keep_recording", False)
+        self.recording_height = job.get("recording_height", 720)
+        self.next_disk_check = 0.0
+        self.archive_bytes = 0
         self.buf = self.dir / "buffer"
         self.buf.mkdir(exist_ok=True)
         (self.dir / "clips").mkdir(exist_ok=True)
@@ -157,6 +166,47 @@ class Session:
         self.facecam_box = None       # where the webcam is, found once the first clip is made
         self.facecam_checked = False  # the look is made once, even when it finds nothing
         self.ai_busy = 0.0            # when the AI check now running was started, 0 when none is
+        self.ad_breaks = adbreak.Breaks()
+        self.ad_probe_busy = False
+        self.ad_probe_end = -1.0
+        self.ad_probe_after = 0.0
+
+    def _ad_state(self):
+        if not self.settings.get("skip_ad_breaks", True):
+            return {"paused": False, "ranges": [], "note": ""}
+        return self.ad_breaks.snapshot()
+
+    def _ad_overlap(self, start, end):
+        return self.settings.get("skip_ad_breaks", True) and self.ad_breaks.overlaps(start, end)
+
+    def _check_ads(self):
+        if not self.settings.get("skip_ad_breaks", True) or self.ad_probe_busy or time.monotonic() < self.ad_probe_after:
+            return
+        with self.lock:
+            if not self.segments:
+                return
+            path, start, end = self.segments[-1]
+        if end <= self.ad_probe_end:
+            return
+        self.ad_probe_end = end
+        self.ad_probe_after = time.monotonic() + adbreak.INTERVAL
+        self.ad_probe_busy = True
+
+        def inspect():
+            try:
+                with tempfile.TemporaryDirectory(prefix="pk-ad-segment-") as folder:
+                    copy = Path(folder) / "segment.ts"
+                    # A rolling buffer can delete this segment on the next analyzer pass.
+                    with self.lock:
+                        shutil.copyfile(path, copy)
+                    self.ad_breaks.observe(start, end, adbreak.read_slate(copy))
+            except (OSError, RuntimeError, subprocess.SubprocessError):
+                with self.ad_breaks.lock:
+                    self.ad_breaks.note = "Ad detection unavailable. Check Windows English OCR."
+            finally:
+                self.ad_probe_busy = False
+
+        threading.Thread(target=ctx.bind(inspect), daemon=True, name="ad_detection").start()
 
     def _ask_ai(self, window=None, why=None):
         """Ask the AI on its own thread, so a slow answer never stops the recording.
@@ -165,6 +215,8 @@ class Session:
         runs at a time; if the running one is stuck far past its own timeout, a new one is let through.
         """
         now = time.time()
+        if self._ad_state()["paused"]:
+            return
         if self.ai_busy and now - self.ai_busy < config.LIVE_AI_TIMEOUT + 60:
             return
 
@@ -228,9 +280,26 @@ class Session:
         self.stop_flag.set()
         with self.lock:
             self.job.update(status="done", stage=note)
+            if self.keep_recording:
+                self.job["archive_status"] = "saving"
         jobs.save(self.job)
         if self.proc and self.proc.poll() is None:
-            self.proc.terminate()
+            proc = self.proc
+            if not self.keep_recording:
+                proc.terminate()
+                return
+
+            def finish_capture():
+                # Let ffmpeg close the last segment and publish its CSV entry.
+                try:
+                    proc.stdin.write(b"q\n")
+                    proc.stdin.flush()
+                    proc.wait(timeout=5)
+                except (OSError, subprocess.TimeoutExpired):
+                    if proc.poll() is None:
+                        proc.terminate()
+
+            threading.Thread(target=finish_capture, daemon=True).start()
 
     def _ingest(self):
         """Record the stream. However this ends, even when ffmpeg cannot start at all, the session is marked as
@@ -247,7 +316,7 @@ class Session:
         url = self.job["source"]["url"]
         while not self.stop_flag.is_set():
             try:
-                info = resolve(url)
+                info = resolve(url, self.recording_height)
             except NotLive as e:
                 fails += 1
                 if self.samples == 0 or fails >= 3:
@@ -271,9 +340,13 @@ class Session:
                     "-reset_timestamps", "1", "-segment_format", "mpegts", "-segment_list", f"{p}.csv",
                     "-segment_list_type", "csv", f"{p}_%05d.ts",
                     "-map", a_in, "-vn", "-ac", "1", "-ar", str(SR), "-f", "s16le", "pipe:1"]
+            if self.stop_flag.is_set():
+                break
             with open(self.dir / "ffmpeg.log", "ab") as errlog:
-                self.proc = subprocess.Popen(cmd, cwd=self.buf, stdout=subprocess.PIPE, stderr=errlog,
+                self.proc = subprocess.Popen(cmd, cwd=self.buf, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errlog,
                                              creationflags=media.NO_WINDOW)
+                if self.stop_flag.is_set():
+                    self.proc.terminate()
                 got = 0
                 while True:
                     data = self.proc.stdout.read(SR * 2)  # one second of 16-bit mono
@@ -307,12 +380,49 @@ class Session:
                         dur = max(0.0, float(b) - float(a))
                     except ValueError:
                         continue
-                    self.segments.append((self.buf / name, self.seg_clock, self.seg_clock + dur))
+                    path = self.buf / name
+                    if self.keep_recording and path.is_file():
+                        self.archive_bytes += path.stat().st_size
+                    self.segments.append((path, self.seg_clock, self.seg_clock + dur))
                     self.seg_clock += dur
                 self.csv_seen[i] = len(rows)
             keep_from = self.seg_clock - self.settings["buffer_min"] * 60
-            while self.segments and self.segments[0][2] < keep_from:
-                self.segments.pop(0)[0].unlink(missing_ok=True)
+            if not self.keep_recording:
+                while self.segments and self.segments[0][2] < keep_from:
+                    self.segments.pop(0)[0].unlink(missing_ok=True)
+
+    def _finish_buffer(self):
+        """Publish an archive only after the stream copy has been probed successfully."""
+        if self.keep_recording:
+            try:
+                self._scan_segments()
+                parts = [path for path, _, _ in self.segments]
+                if not parts:
+                    raise ValueError("There were no completed video segments to save.")
+                if any(not p.is_file() for p in parts):
+                    raise ValueError("One or more recording segments are missing.")
+                archive = self.dir / "recording.mkv"
+                temporary = self.dir / "recording.partial.mkv"
+                manifest = self.buf / "archive.ffconcat"
+                manifest.write_text("".join(f"file '{path.name}'\n" for path in parts), encoding="utf-8")
+                try:
+                    media.run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "1", "-i", str(manifest),
+                               "-map", "0:v:0", "-map", "0:a:0", "-c", "copy", str(temporary)])
+                    info = media.probe(temporary)
+                    temporary.replace(archive)
+                finally:
+                    temporary.unlink(missing_ok=True)
+                    manifest.unlink(missing_ok=True)
+                self.job.update(archive_status="ready", archive_duration=info["duration"])
+                self.job.pop("archive_error", None)
+                jobs.save(self.job)
+            except (RuntimeError, OSError, ValueError) as error:
+                self.job.update(archive_status="error", archive_error=media_safe(error))
+                jobs.save(self.job)
+                return
+        for path in self.buf.iterdir():
+            if path.is_file():
+                path.unlink(missing_ok=True)
 
     # ---------------------------------------------------------------- chat (Twitch only)
     def _chat(self, channel):
@@ -388,6 +498,11 @@ class Session:
                 return False
             audio = np.frombuffer(bytes(self.pending[: n * 2]), dtype=np.int16)
             base = self.pending_base
+            if self._ad_state()["paused"]:
+                del self.pending[: n * 2]
+                self.pending_base += n
+                self.t_done = self.pending_base / SR
+                return True
         cut = n
         if not hurry or n > SR * 24:
             # cut at the quietest moment between 4 and 6.5 s, so no word is split; the rest waits for the next pass
@@ -448,12 +563,19 @@ class Session:
         """Judge 1 reads only the words. If it finds a moment, judge 2 reads only the loudness and chat activity
         for the same stretch, without seeing the words. A clip is made when both say yes (or as set in Setup)."""
         st = self.settings
+        if self._ad_state()["paused"]:
+            return
         every = int(st.get("ai_every_min", 3)) or 3
         if window:                    # just the stretch around a jump, or around someone saying "clip"
             ws, now = max(0.0, window[0]), window[1]
         else:
             now = self.t_done
             ws = max(0.0, now - max(every, 3) * 60 - 90)  # each check overlaps the last by 90 s, so nothing falls between
+        # After an ad, never send a combined pre-ad/post-ad conversation to a judge.
+        ranges = self._ad_state()["ranges"]
+        for begin, finish in ranges:
+            if begin < now and finish > ws:
+                ws = max(ws, finish + 1)
         self.last_check = self.t_done
         win = [w for w in self.words if ws <= w["s"] <= now]
         recent = [c for c in self.job["clips"] if c.get("score", 0) > 0 and time.time() - c.get("made_at", 0) < 3600]
@@ -490,6 +612,8 @@ class Session:
         else:
             chat = [self.chat.get(t, 0) for t in range(lo, hi)] if (self.chat_on or self.chat_total) else None
             unit = "messages"
+        if self._ad_state()["paused"]:
+            return
         try:
             sig, tok2 = brain.judge_signals(z[lo:hi], chat, lo, now, unit=unit, timeout=config.LIVE_AI_TIMEOUT)
             self.checks += 1
@@ -515,7 +639,8 @@ class Session:
                                                      st["decide_mode"] == "either" else "Forced: no clip for a while")
             c["judges"] = {"words": c["score"], "reaction": rs or None, "why": why}
             c["reason"] = f"{c['reason']} ({why.lower()}.)"
-            self._add_clip(c)
+            if not self._add_clip(c):
+                continue
             self._verdict(verdict, "Clipped: " + why.lower())
             added += 1
             must = False
@@ -553,6 +678,10 @@ class Session:
 
     def _manual_step(self):
         for req in [m for m in self.manual if m["end"] <= self.t_done or self.ended]:
+            if self._ad_overlap(req["start"], req["end"]):
+                self.manual.remove(req)
+                self._verdict({"t": round(req["end"])}, "Manual cut skipped: detected ad break")
+                continue
             text = " ".join(w["w"] for w in self.words if req["start"] <= w["s"] <= req["end"])
             usage.set_context(self.job["creator"], self.job["title"] or "Live stream")
             try:
@@ -570,13 +699,19 @@ class Session:
             self._add_clip(c)
 
     def _add_clip(self, c):
+        if self._ad_overlap(c["start"], c["end"]):
+            self._verdict({"t": round(c["end"])}, "Clip skipped: overlaps a detected ad break")
+            return False
         self.n += 1
         c.update(id=f"clip{self.n:03d}", style=self.settings["style"], layout=self.settings["layout"],
                  captions=self.job["options"].get("captions", True), status="queued", version=0, made_at=time.time())
+        if c.get("judges") and self.settings.get("live_auto_edit"):
+            c.update(auto_edit=True, captions=True)
         with self.lock:
             self.job["clips"].append(c)
         jobs.save(self.job)
         jobs.submit_live(lambda: self._render(c))
+        return True
 
     def _render(self, clip):
         """Runs on the render worker: copy the needed buffer pieces, then make the clip."""
@@ -588,6 +723,10 @@ class Session:
             time.sleep(1)
         with self.lock:
             segs = [s for s in self.segments if s[2] > clip["start"] - PAD and s[1] < clip["end"] + PAD and s[0].exists()]
+        if self._ad_overlap(clip["start"], clip["end"]):
+            clip.update(status="error", error="This cut overlaps a detected ad break. Choose a gameplay range.")
+            jobs.save(self.job)
+            return
         if not segs or segs[0][1] > clip["start"] + 2:
             clip.update(status="error", error="That part of the stream is no longer in the buffer.")
             jobs.save(self.job)
@@ -621,6 +760,14 @@ class Session:
         clip.update(src=str(src), src_offset=round(offset, 2), src_end=round(offset + dur, 2))
         clip["start"] = max(clip["start"], clip["src_offset"])
         clip["end"] = min(clip["end"], clip["src_end"])
+        if clip.get("judges") and self.settings.get("visual_review", False):
+            from . import vision_review
+            review = vision_review.inspect_candidate(src, max(0.0, clip["start"] - offset), clip["end"] - offset)
+            clip["visual_review"] = review
+            if review["decision"] == "reject":
+                clip.update(status="error", error="Visual review rejected this candidate: " + review["reason"])
+                jobs.save(self.job)
+                return
         jobs.render_one(self.job, clip, list(self.words))
 
     def _align(self, src, guess, dur):
@@ -653,16 +800,21 @@ class Session:
         end = self.samples / SR
         if end < 5:
             raise ValueError("Nothing has been recorded yet.")
+        if self._ad_overlap(max(0.0, end - seconds), end):
+            raise ValueError("That range includes a detected ad break. Wait for gameplay or disable Skip ad breaks in Setup.")
         self.manual.append({"start": max(0.0, end - seconds), "end": end})
 
     def _publish(self):
         elapsed = self.samples / SR
+        ad_state = self._ad_state()
         lines = brain.make_lines([w for w in self.words if w["s"] >= self.t_done - 45])[-5:]
         with self.lock:
             sec = int(elapsed)
             self.job.update(
                 duration=elapsed,
+                ad_breaks=ad_state["ranges"],
                 live={"elapsed": round(elapsed), "buffer_sec": round(self.segments[-1][2] - self.segments[0][1]) if self.segments else 0,
+                      "ad_break": ad_state["paused"], "ad_detection_note": ad_state["note"],
                       "lines": [l["text"] for l in lines], "level": [round(x) for x in self.db[-60:]],
                       "chat": [self.chat.get(t, 0) for t in range(max(0, sec - 60), sec)] if self.chat_on or self.chat_total else None,
                       "checks": self.checks, "skipped": self.skipped, "tokens": self.tokens, "words": len(self.words),
@@ -682,7 +834,13 @@ class Session:
                     if time.time() - self.started_at > config.MAX_LIVE_HOURS * 3600:
                         self.stop(f"Stopped after {config.MAX_LIVE_HOURS:g} hours, the longest one recording can run")
                 self._scan_segments()
+                self._check_ads()
                 busy = self._transcribe_step()
+                if self.keep_recording and not self.stop_flag.is_set() and time.monotonic() >= self.next_disk_check:
+                    self.next_disk_check = time.monotonic() + 15
+                    reserve = max(1024 ** 3, self.archive_bytes + 256 * 1024 ** 2)
+                    if shutil.disk_usage(self.dir).free < reserve:
+                        self.stop("Stopped to leave space for saving the full recording")
                 if not started and self.samples:
                     started = True
                     self.job.update(status="live", stage="Recording")
@@ -693,7 +851,10 @@ class Session:
                 every = int(self.settings.get("ai_every_min", 3)) or 3
                 self._watch_spikes()
                 sp, said = self.spike, self.said
-                if self.user_stopped:
+                if self._ad_state()["paused"]:
+                    self.spike = self.said = None
+                    self.last_check = self.t_done
+                elif self.user_stopped:
                     pass
                 elif said and (self.t_done >= said["t"] + self.SAID_AFTER or (self.ended and not busy)):
                     self.said = None
@@ -710,7 +871,7 @@ class Session:
             # clip, and cleanup() deletes the buffer that clip is cut from. That is true after a stop as
             # well as at the end of a stream, so both wait for it. Stopping is still instant on the page:
             # stop() has already written the status.
-            if ((self.user_stopped and not self.manual and not self.ai_busy)
+            if ((self.user_stopped and self.ended and not self.manual and not self.ai_busy)
                     or (self.ended and not busy and not self.ai_busy
                         and len(self.pending) < SR * 2 and not self.manual)):
                 break
@@ -718,6 +879,8 @@ class Session:
                 time.sleep(2)
         failed = bool(self.job.get("error")) and not started
         self.job.update(status="error" if failed else "done", stage="Could not record" if failed else self.end_note)
+        if self.keep_recording:
+            self.job["archive_status"] = "saving"
         jobs.save(self.job)
         creators.log(cid, f"Recording finished ({self.end_note.lower()}): {len(self.job['clips'])} clips, "
                           f"{round(self.samples / SR / 60)} min" if not failed else f"Recording failed: {self.job['error']}")
@@ -729,10 +892,11 @@ class Session:
                           f"{round(self.samples / SR / 60)} min.")
 
         def cleanup():  # runs after any queued renders, then frees the buffer
-            for f in self.buf.glob("*"):
-                f.unlink(missing_ok=True)
-            self.finished = True
-            SESSIONS.pop(self.job["id"], None)
+            try:
+                self._finish_buffer()
+            finally:
+                self.finished = True
+                SESSIONS.pop(self.job["id"], None)
 
         jobs.submit_live(cleanup)
 
@@ -742,12 +906,19 @@ def recover(job):
     c = creators.get(job["creator"]) or dict(creators.DEFAULTS)
     s = Session(job, c)
     s.ended, s.end_note = True, "Recording stopped when the studio closed"
-    s.part = len(list(s.buf.glob("p*.csv")))
+    s.user_stopped = True
+    if s.keep_recording:
+        job["archive_status"] = "saving"
+        SESSIONS[job["id"]] = s
+        jobs.save(job)
+    s.part = max((int(f.stem[1:]) for f in s.buf.glob("p*.csv") if f.stem[1:].isdigit()), default=0)
     s.seg_clock = 0.0
     s.csv_seen = {}
     with s.lock:
         for i in range(1, s.part + 1):
             f = s.buf / f"p{i:02d}.csv"
+            if not f.is_file():
+                continue
             rows = [r.split(",") for r in f.read_text(encoding="utf-8", errors="ignore").splitlines() if r.count(",") >= 2]
             for name, a, b in (r[:3] for r in rows):
                 try:
@@ -767,11 +938,13 @@ def recover(job):
         jobs.submit_live(lambda k=k: s._render(k))
 
     def cleanup():
-        for f in s.buf.glob("*"):
-            f.unlink(missing_ok=True)
-        job.pop("recover", None)
-        jobs.save(job)
-        creators.log(job["creator"], f"Finished {len(todo)} clip(s) from a recording interrupted by a restart")
+        try:
+            s._finish_buffer()
+            job.pop("recover", None)
+            jobs.save(job)
+            creators.log(job["creator"], f"Finished {len(todo)} clip(s) from the saved recording buffer")
+        finally:
+            SESSIONS.pop(job["id"], None)
 
     jobs.submit_live(cleanup)
 
@@ -792,12 +965,16 @@ def start_session(creator: dict, url=None) -> dict:
         raise ValueError(f"You're already recording {len(active_mine())} streams, the most this server allows at once. Stop one first.")
     if len(active()) >= config.MAX_LIVE_TOTAL or (active() and load.busy()):
         raise ValueError("PeakCut is recording as many streams as it can right now. Try again in a little while.")
+    if creator.get("keep_recording") and shutil.disk_usage(creators.root(creator["id"])).free < 1024 ** 3:
+        raise ValueError("Free up at least 1 GB on the recording drive before saving a full recording.")
     from . import tools
     if tools.missing():
         raise ValueError(tools.HELP)
     job = jobs.create({"type": "live", "url": url, "name": f"{creator['name']} live"}, {}, enqueue=False,
                       creator=creator["id"], kind="live")
-    job.update(status="live", stage="Connecting to the stream")
+    job.update(status="live", stage="Connecting to the stream",
+               keep_recording=creator.get("keep_recording", False),
+               recording_height=1080 if creator.get("live_auto_edit") else 720)
     jobs.save(job)
     Session(job, creator).start()
     return job

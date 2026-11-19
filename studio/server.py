@@ -34,7 +34,7 @@ def _quiet(fn):
         print(f"  {e}", flush=True)
 
 
-app = FastAPI(title="PeakCut", docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="letsclip", docs_url=None, redoc_url=None, openapi_url=None)
 WEB = config.ROOT / "web"
 OPEN = ("/api/auth/", "/pub/", "/api/public", "/auth/google/", "/auth/verify", "/brand/", "/assets/", "/healthz", "/favicon.ico", "/robots.txt", "/sitemap.xml")
 PAGES = {"/": "landing.html", "/login": "auth.html", "/signup": "auth.html", "/reset": "reset.html",
@@ -424,14 +424,15 @@ def brand(name: str):
 
 @app.get("/assets/{name}")
 def asset(name: str):
-    if not re.fullmatch(r"[\w\-]+\.js", name) or not (WEB / name).is_file():
+    if not re.fullmatch(r"[\w\-]+\.(js|css)", name) or not (WEB / name).is_file():
         raise HTTPException(404)
-    return FileResponse(WEB / name, media_type="text/javascript", headers={"Cache-Control": "public, max-age=86400, stale-while-revalidate=604800"})
+    return FileResponse(WEB / name, media_type="text/css" if name.endswith(".css") else "text/javascript",
+                        headers={"Cache-Control": "private, no-cache"})
 
 
 @app.get("/favicon.ico")
 def favicon():
-    return RedirectResponse("/brand/favicon.svg", 308)
+    return RedirectResponse("/brand/letsclip-mark.svg", 308)
 
 
 # ================================================================ sign up, sign in, sign out
@@ -685,6 +686,45 @@ def get_job(jid: str):
     return jobs.public(_job_or_404(jid))
 
 
+@app.get("/media/{jid}/recording.mkv")
+def download_recording(jid: str):
+    path = jobs.recording_file(_job_or_404(jid))
+    if path is None:
+        raise HTTPException(404, "The full recording is unavailable.")
+    return FileResponse(path, filename=f"recording-{jid}.mkv", headers={"Cache-Control": "private, no-store"})
+
+
+@app.post("/api/jobs/{jid}/recording/cuts")
+def recording_cuts(jid: str, body: dict = Body(default={})):
+    _need_verified()
+    job = _job_or_404(jid)
+    _throttle("recordingcuts:" + ctx.uid(), 15, 600)
+    _quota()
+    try:
+        with _create_lock:
+            _job_slots()
+            return jobs.public(jobs.make_recording_cuts(job, body))
+    except ValueError as error:
+        raise HTTPException(400, str(error))
+    except FileNotFoundError as error:
+        raise HTTPException(404, str(error))
+    except OSError as error:
+        raise HTTPException(409, str(error))
+
+
+@app.post("/api/jobs/{jid}/recording/retry-save")
+def retry_recording_save(jid: str):
+    job = _job_or_404(jid)
+    _throttle("recordingarchive:" + ctx.uid(), 5, 600)
+    with _create_lock:
+        if (job.get("kind") != "live" or job.get("archive_status") != "error"
+                or jid in live.SESSIONS or not any((Path(job["dir"]) / "buffer").glob("*.ts"))):
+            raise HTTPException(409, "There is no saved recording buffer to retry.")
+        _quota()
+        live.recover(job)
+    return jobs.public(job)
+
+
 @app.get("/api/preview")
 def link_preview(request: Request, url: str = ""):
     url = url.strip()[:500]
@@ -927,6 +967,65 @@ def upload_cancel(upid: str):
     return {"ok": True}
 
 
+@app.post("/api/jobs/{jid}/scan-again")
+def scan_again(jid: str):
+    _need_verified()
+    job = _job_or_404(jid)
+    with _create_lock:
+        _job_slots()
+        try:
+            jobs.retry_valorant_scan(job)
+        except ValueError as e:
+            raise HTTPException(409, str(e))
+    return jobs.public(job)
+
+
+def _post_text_clip(jid, cid):
+    job = _job_or_404(jid)
+    clip = next((c for c in job["clips"] if c["id"] == cid), None)
+    if not clip:
+        raise HTTPException(404, "No such clip")
+    if clip.get("status") != "done":
+        raise HTTPException(409, "Wait for this clip to finish before writing its post text.")
+    return job, clip
+
+
+@app.post("/api/jobs/{jid}/clips/{cid}/post-text/generate")
+def generate_post_text(jid: str, cid: str, body: dict = Body(default={})):
+    from . import post_text
+    job, clip = _post_text_clip(jid, cid)
+    _throttle("posttext:" + ctx.uid(), 15, 600, "Wait a moment before generating more post text.")
+    try:
+        context, language = post_text.options(body)
+        span = [clip["start"], clip["end"]]
+        result = post_text.generate(job, dict(clip), context, language)
+    except ValueError as error:
+        raise HTTPException(400, str(error))
+    except Exception:
+        raise HTTPException(502, "No AI connection returned usable post text. Check AI settings and try again. Your saved text was kept.")
+    if jobs.get(jid) is not job or clip not in job["clips"] or span != [clip["start"], clip["end"]] or clip.get("status") != "done":
+        raise HTTPException(409, "The clip changed while the AI was writing. Generate again for the saved cut.")
+    clip["post_text"] = result
+    jobs.save(job)
+    return result
+
+
+@app.put("/api/jobs/{jid}/clips/{cid}/post-text")
+def save_post_text(jid: str, cid: str, body: dict = Body(...)):
+    from . import post_text
+    job, clip = _post_text_clip(jid, cid)
+    try:
+        context, language = post_text.options(body)
+        result = post_text.clean(body)
+    except ValueError as error:
+        raise HTTPException(400, str(error))
+    result.update(context=context, language=language, span=[clip["start"], clip["end"]],
+                  rules_version=post_text.RULES_VERSION)
+    clip["post_text"] = result
+    jobs.save(job)
+    return result
+
+
 @app.post("/api/jobs/{jid}/clips/{cid}/render")
 def rerender(jid: str, cid: str, body: dict = Body(...)):
     job = _job_or_404(jid)
@@ -941,6 +1040,33 @@ def rerender(jid: str, cid: str, body: dict = Body(...)):
     except (ValueError, TypeError) as e:
         raise HTTPException(400, str(e))
     return jobs.public(job)
+
+
+_editing_lock = threading.Lock()
+
+
+@app.get("/api/jobs/{jid}/clips/{cid}/editing")
+def clip_editing(jid: str, cid: str):
+    from . import editing
+    job = _job_or_404(jid)
+    clip = next((c for c in job["clips"] if c["id"] == cid), None)
+    if not clip:
+        raise HTTPException(404, "No such clip")
+    if clip.get("status") != "done":
+        raise HTTPException(409, "Wait for rendering to finish.")
+    _throttle("editpreview:" + ctx.uid(), 20, 600)
+    if not _editing_lock.acquire(blocking=False):
+        raise HTTPException(409, "A source preview is being prepared. Try again shortly.")
+    try:
+        return editing.preview(job, dict(clip))
+    except FileNotFoundError as error:
+        raise HTTPException(404, str(error))
+    except ValueError as error:
+        raise HTTPException(400, str(error))
+    except Exception:
+        raise HTTPException(502, "The source preview could not be prepared. Your clip is still available.")
+    finally:
+        _editing_lock.release()
 
 
 @app.delete("/api/jobs/{jid}")
@@ -1275,6 +1401,82 @@ def ai_put(request: Request, body: dict = Body(...)):
     return out
 
 
+@app.put("/api/ai/pool")
+def ai_pool_save(request: Request, body: dict = Body(...)):
+    from . import ai_pool
+    _admin(request)
+    try:
+        result = ai_pool.save(body)
+    except (ValueError, TypeError) as e:
+        raise HTTPException(400, str(e))
+    usage.forget_all()
+    ctx.bump()
+    return result
+
+
+@app.post("/api/ai/pool/import")
+def ai_pool_import(request: Request):
+    from . import ai_pool
+    _admin(request)
+    try:
+        result = ai_pool.import_current()
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    ctx.bump()
+    return result
+
+
+@app.post("/api/ai/pool/test")
+def ai_pool_test(request: Request, body: dict = Body(default={})):
+    from . import ai_pool
+    _admin(request)
+    _throttle("pooltest:" + ctx.uid(), 20, 600)
+    rid = body.get("id")
+    if rid and not any(row["id"] == rid for row in ai_pool.settings().get("routes", [])):
+        raise HTTPException(404, "No such AI connection.")
+    try:
+        result = ai_pool.test(rid, body.get("kind", "text"))
+    except ValueError as error:
+        raise HTTPException(400, str(error))
+    except Exception:
+        raise HTTPException(502, ai.problem["text"] or "The connection test failed.")
+    usage.forget_all()
+    ctx.bump()
+    return result
+
+
+@app.post("/api/ai/pool/models")
+def ai_pool_models(request: Request, body: dict = Body(...)):
+    from . import ai_pool
+    _admin(request)
+    _throttle("poolmodels:" + ctx.uid(), 30, 600)
+    saved = next((row for row in ai_pool.settings().get("routes", []) if row["id"] == body.get("id")), {})
+    provider = body.get("provider") or saved.get("provider")
+    if provider not in ai.PROVIDERS:
+        raise HTTPException(400, "Choose a provider.")
+    key = body.get("key") or (saved.get("key", "") if saved.get("provider") == provider else "")
+    address = ai.PROVIDERS[provider][1]
+    if provider == "custom":
+        address = str(body.get("base_url") or saved.get("base_url") or "").rstrip("/")
+    if not key and provider not in ai.NO_KEY:
+        raise HTTPException(400, "Paste a key first.")
+    if provider != "cloudflare" and not re.fullmatch(r"https?://[^\s?#]+", address):
+        raise HTTPException(400, "Enter a valid API address.")
+    route = {"provider": provider, "key": key, "base_url": address, "model": body.get("model") or "list-models"}
+    try:
+        with ai_pool.connection(route):
+            if route["provider"] == "cloudflare":
+                return {"models": sorted(ai_pool.FREE_CLOUDFLARE)}
+            models = ai.list_models()
+            if route["provider"] == "openrouter":
+                models = [m for m in models if m.endswith(":free") or m == "openrouter/free"]
+                if "openrouter/free" not in models:
+                    models.insert(0, "openrouter/free")
+            return {"models": models}
+    except Exception:
+        raise HTTPException(502, "Could not list models. Check the key and provider.")
+
+
 @app.post("/api/ai/models")
 def ai_models(request: Request, body: dict = Body(default={})):
     _admin(request)
@@ -1541,7 +1743,7 @@ def admin_delete_user(request: Request, uid: str, body: dict = Body(...)):
 
 
 def main():
-    print(f"\n  PeakCut is running:  {config.PUBLIC_URL}\n")
+    print(f"\n  letsclip is running:  {config.PUBLIC_URL}\n")
     if not config.ACCOUNTS and (config.HTTPS or config.HOST not in ("127.0.0.1", "localhost", "::1")):
         print("  Sign-in is off, so anyone who can reach this address can use PeakCut and its AI key.\n"
               "  On a server other people can reach, set PEAKCUT_ACCOUNTS=1 in .env.\n", flush=True)

@@ -183,6 +183,11 @@ def loud_zscore(db):
 def ask_ai(prompt, schema=None, purpose="AI call", timeout=None):
     """Try each model in order, with a couple of retries for rate limits and overloads.
     Returns (the answer, the model that gave it, tokens used) and notes the tokens in the usage record."""
+    from . import ai_pool
+    if ai_pool.enabled():
+        out, model, sent, wrote = ai_pool.chat(prompt, schema or SCHEMA, timeout)
+        usage.record(sent, wrote, purpose)
+        return out, model, sent + wrote
     if not config.ai_ready():
         raise RuntimeError("The AI is not set up on this server.")
     last = None

@@ -11,7 +11,7 @@ import traceback
 import uuid
 from pathlib import Path
 
-from . import brain, config, creators, ctx, facecam, games, load, media, quality, render, roman, safe, transcribe, usage
+from . import brain, config, creators, ctx, facecam, games, load, media, quality, render, roman, safe, transcribe, usage, valorant
 
 class _FairQueue:
     """Whose video is next. Each person has their own line and the lines take turns, so someone who adds ten
@@ -108,7 +108,8 @@ _lock = threading.RLock()
 on_clip_ready: list = []   # callbacks (job, clip), run once when a clip first finishes
 
 DEFAULTS = {"max_clips": 6, "min_len": 15, "max_len": 60, "style": "bounce", "layout": "blur", "quality": 720,
-            "range_start": None, "range_end": None, "captions": True}
+            "range_start": None, "range_end": None, "captions": True, "exact_cut": False,
+            "valorant_review": False, "gta_review": False, "aspect_ratio": "9:16"}
 
 
 LIMITS = {"max_clips": (1, 20), "min_len": (5, 120), "max_len": (10, 180), "quality": (360, 1080)}
@@ -118,9 +119,11 @@ def clean_options(options) -> dict:
     """Only known settings, each inside its allowed range. Raises ValueError on nonsense."""
     out = {}
     for k, v in (options if isinstance(options, dict) else {}).items():
-        if k == "captions":
+        if k in ("captions", "exact_cut", "valorant_review", "gta_review"):
             if not isinstance(v, bool):
-                raise ValueError("Captions must be on or off.")
+                label = {"captions": "Captions", "exact_cut": "Exact cut", "valorant_review": "Valorant review",
+                         "gta_review": "GTA review"}[k]
+                raise ValueError(f"{label} must be on or off.")
             out[k] = v
             continue
         if k not in DEFAULTS or v in ("", None):
@@ -132,6 +135,9 @@ def clean_options(options) -> dict:
             v = v if v in render.STYLES else DEFAULTS["style"]
         elif k == "layout":
             v = v if v in render.LAYOUTS else DEFAULTS["layout"]
+        elif k == "aspect_ratio":
+            if v not in render.RATIOS:
+                raise ValueError("Choose a supported aspect ratio.")
         else:                                    # range_start, range_end: seconds into the video
             v = float(v)
             if not math.isfinite(v) or v < 0:
@@ -139,6 +145,8 @@ def clean_options(options) -> dict:
         out[k] = v
     if out.get("range_end") is not None and out["range_end"] <= out.get("range_start", 0):
         raise ValueError("The end of the chosen part must be after its start.")
+    if out.get("exact_cut") and (out.get("range_start") is None or out.get("range_end") is None):
+        raise ValueError("Enter both timestamps to cut a range.")
     return out
 
 
@@ -217,6 +225,8 @@ def _load_file(f: Path, uid: str):
     if job.get("status") == "live":
         job.update(status="done", stage="Recording paused by a server update", was_live=True)
     buffered = job.get("kind") == "live" and any((f.parent / "buffer").glob("*.ts"))
+    if buffered and job.get("keep_recording") and job.get("archive_status") != "ready":
+        job["recover"] = True
     for c in job.get("clips", []):
         c.setdefault("captions", job["options"]["captions"])
         if c.get("src"):
@@ -292,6 +302,10 @@ def create(source: dict, options: dict, enqueue=True, creator=None, kind="video"
     else:
         d, base, creator = config.user_dir(ctx.uid()) / "jobs" / jid, dict(DEFAULTS), None
     opts = {**base, **clean_options(options)}
+    if opts["valorant_review"] and opts["gta_review"]:
+        raise ValueError("Choose one game studio for this video.")
+    if opts["valorant_review"] or opts["gta_review"]:
+        opts["captions"] = False
     if opts["min_len"] >= opts["max_len"]:
         opts["min_len"] = max(5, opts["max_len"] - 5)
     job = {"id": jid, "user": ctx.uid(), "kind": kind, "creator": creator, "dir": str(d), "created": time.time(), "source": source,
@@ -309,6 +323,48 @@ def create(source: dict, options: dict, enqueue=True, creator=None, kind="video"
 
 def enqueue(job):
     save(job)
+    _q.put(("job", job["id"], None), user=job["user"])
+
+
+def recording_file(job):
+    if job.get("kind") != "live" or job.get("archive_status") != "ready":
+        return None
+    path = Path(job["dir"]) / "recording.mkv"
+    return path if path.is_file() else None
+
+
+def make_recording_cuts(recording, options):
+    """Give the new job its own source entry so it can outlive deletion of the recording."""
+    options = clean_options(options)
+    duration = recording.get("archive_duration", 0)
+    if (options.get("range_start") or 0) >= duration or (options.get("range_end") or 0) > duration + 0.5:
+        raise ValueError("Choose timestamps within the saved recording.")
+    with _lock:
+        source = recording_file(recording) if get(recording["id"]) is recording else None
+        if source is None:
+            raise FileNotFoundError("The full recording is unavailable.")
+        job = create({"type": "file", "name": recording["title"]}, options, enqueue=False,
+                     creator=recording.get("creator"))
+        target = Path(job["dir"]) / "source.mkv"
+        try:
+            os.link(source, target)
+        except OSError:
+            delete(job["id"])
+            raise OSError("PeakCut couldn't reuse the saved video. Download it and upload it as a video instead.") from None
+        job["source"]["path"] = str(target)
+        job.update(uploader=recording.get("uploader", ""), recording_id=recording["id"],
+                   recording_ad_breaks=recording.get("ad_breaks", []))
+        enqueue(job)
+        return job
+
+
+def retry_valorant_scan(job):
+    if (job["status"] != "done" or job["clips"] or not job["options"].get("valorant_review")
+            or job["options"].get("exact_cut") or job["source"]["type"] != "file"):
+        raise ValueError("Only finished Valorant uploads with no cuts can be scanned again.")
+    if not Path(job["source"]["path"]).is_file():
+        raise ValueError("The original recording is missing. Upload it again to scan it.")
+    _set(job, status="queued", stage="Waiting to scan again", progress=0, done_blocks=0, hud_note="", ai={})
     _q.put(("job", job["id"], None), user=job["user"])
 
 
@@ -346,8 +402,16 @@ def request_render(jid, cid, changes: dict):
     job = _jobs[jid]
     clip = next(c for c in job["clips"] if c["id"] == cid)
     new = dict(clip)
+    if "auto_edit" in changes and clip.get("auto_edit") is not None:
+        if not isinstance(changes["auto_edit"], bool):
+            raise ValueError("Shorten quiet pauses must be on or off.")
+        new["auto_edit"] = changes["auto_edit"]
+        if not new["auto_edit"]:
+            new.pop("removed_pause_seconds", None)
     if "captions" in changes:
         new.update(clean_options({"captions": changes["captions"]}))
+    if "aspect_ratio" in changes:
+        new.update(clean_options({"aspect_ratio": changes["aspect_ratio"]}))
     for k in ("start", "end"):
         if k in changes:
             new[k] = round(float(changes[k]), 2)
@@ -356,8 +420,31 @@ def request_render(jid, cid, changes: dict):
         new["end"] = min(new["end"], clip["src_end"])
     if not (math.isfinite(new["start"]) and math.isfinite(new["end"])) or new["start"] < 0:
         raise ValueError("Those times aren't valid.")
-    if not 3 <= new["end"] - new["start"] <= 180:
+    length = new["end"] - new["start"]
+    options = job.get("options", {})
+    from . import editing
+    if "keep_ranges" in changes:
+        new["keep_ranges"] = editing.ranges(changes["keep_ranges"], new["start"], new["end"])
+    elif (new["start"], new["end"]) != (clip["start"], clip["end"]):
+        new["keep_ranges"] = []
+    for field in ("crop_x", "crop_y"):
+        if field in changes:
+            value = float(changes[field])
+            if not math.isfinite(value) or not 0 <= value <= 1:
+                raise ValueError("Crop positions must be between 0 and 1.")
+            new[field] = value
+    if "audio_normalize" in changes:
+        if not isinstance(changes["audio_normalize"], bool):
+            raise ValueError("Normalize audio must be on or off.")
+        new["audio_normalize"] = changes["audio_normalize"]
+    if options.get("exact_cut"):
+        if round(length, 2) < 0.01:
+            raise ValueError("The end must be after the start.")
+    elif not 3 <= length <= 180:
         raise ValueError("A clip can be 3 to 180 seconds long.")
+    if ((options.get("exact_cut") or options.get("valorant_review") or options.get("gta_review")) and job.get("duration")
+            and (new["start"] >= job["duration"] or new["end"] > job["duration"] + 0.01)):
+        raise ValueError("The trim timestamps must be within the video.")
     for k in ("hook", "title", "description", "style", "layout"):
         if k in changes:
             new[k] = str(changes[k])[:{"hook": 60, "title": 100, "description": 2000}.get(k, 20)]
@@ -382,7 +469,18 @@ def render_one(job, clip, words):
         if not clip.get("src"):
             clip["end"] = min(clip["end"], job["duration"])
         local = dict(clip, start=clip["start"] - off, end=clip["end"] - off, hook=roman.to_roman(clip.get("hook") or ""))
-        near = _caption_words(job, clip, words, off) if clip.get("captions", True) else []
+        if clip.get("keep_ranges"):
+            local["keep_ranges"] = [[a - off, b - off] for a, b in clip["keep_ranges"]]
+        options = job.get("options", {})
+        local["preserve_audio"] = options.get("exact_cut") or options.get("valorant_review") or options.get("gta_review")
+        if "audio_normalize" in clip:
+            local["preserve_audio"] = not clip["audio_normalize"]
+        if options.get("exact_cut") or clip.get("hud_banner"):
+            near = roman.words(words) if clip.get("captions", True) else []
+        else:
+            near = _caption_words(job, clip, words, off) if clip.get("captions", True) else []
+            if local.get("auto_edit") and not clip.get("captions", True):
+                near = [dict(w, s=w["s"] - off, e=w["e"] - off) for w in words if clip["start"] <= w["s"] < clip["end"]]
         out = render.render_clip(src, d / "clips", clip["id"], local, near, job["width"], job["height"])
         clip.update(out, status="done", version=clip.get("version", 0) + 1, error=None)
         post = {k: clip[k] for k in ("title", "description", "hashtags", "hook", "start", "end", "score")}
@@ -523,7 +621,7 @@ def _covers(words: list, start: float, end: float) -> bool:
     return len(inside) >= 25 * minutes and inside[-1]["s"] >= start + 0.85 * (end - start)
 
 
-def _facecam(job) -> list | None:
+def _facecam(job, use_ai=True) -> list | None:
     """Where the webcam is in the source: once for the whole video, for every clip of it.
 
     Only a sure answer is used. A box that is a scoreboard drawn over the game would
@@ -534,7 +632,7 @@ def _facecam(job) -> list | None:
     if not path or not Path(path).is_file():
         return None
     try:
-        box = facecam.detect(path, ask=brain.look_for_facecam)
+        box = facecam.detect(path, ask=brain.look_for_facecam if use_ai else None)
     except Exception:  # noqa: BLE001 - a missing facecam is not a failure
         return None
     if not box or box.get("conf") != "high":
@@ -543,15 +641,104 @@ def _facecam(job) -> list | None:
     return job["facecam"]
 
 
+def _range_words(path, d, start, end):
+    wav = d / "audio.wav"
+    try:
+        media.extract_audio(path, wav, start=start, end=end)
+        return [dict(w, s=round(w["s"] + start, 2), e=round(w["e"] + start, 2))
+                for w in transcribe.transcribe(media.load_audio(wav))]
+    finally:
+        wav.unlink(missing_ok=True)
+
+
+def _cut_range(job, d, src, options):
+    start, end = options["range_start"], options["range_end"]
+    limit = config.MAX_VIDEO_HOURS * 3600
+    _set(job, status="running", stage="Opening the source video", progress=0.03, error=None, clips=[], ai={})
+    if src["type"] == "url":
+        meta = media.info(src["url"])
+        if meta["kind"] != "video" or meta["is_live"]:
+            raise ValueError("Choose a single video that has finished recording.")
+        if meta["duration"] > limit:
+            raise ValueError(f"That video is longer than {config.MAX_VIDEO_HOURS:g} hours, which is the limit.")
+        if meta["duration"] and start >= meta["duration"]:
+            raise ValueError("The start timestamp is outside the video.")
+        _set(job, title=meta["title"], uploader=meta["uploader"])
+        path = media.download(src["url"], d, int(options["quality"]))
+    else:
+        path = Path(src["path"])
+    info = media.probe(path)
+    duration = info["duration"]
+    if duration > limit:
+        raise ValueError(f"That video is longer than {config.MAX_VIDEO_HOURS:g} hours, which is the limit.")
+    # A displayed whole-second timestamp can round past the last frame.
+    if start >= duration or end > duration + 0.5:
+        raise ValueError("The cut timestamps must be within the video.")
+    end = min(end, duration)
+    _set(job, source_path=str(path), **info)
+    if not job.get("thumb") and media.save_thumb(d, video=path):
+        _set(job, thumb=True)
+    words = []
+    if options["captions"]:
+        _set(job, stage="Writing captions for the chosen range", progress=0.15)
+        words = _range_words(path, d, start, end)
+        (d / "words.json").write_text(json.dumps(words), encoding="utf-8")
+    clip = {"id": "clip01", "start": start, "end": end, "title": job["title"], "description": "",
+            "hashtags": [], "hook": "", "score": 0, "reason": "Cut from the timestamps you entered.",
+            "style": options["style"], "layout": options["layout"], "captions": options["captions"],
+            "status": "queued", "version": 0}
+    clip["aspect_ratio"] = options.get("aspect_ratio", "9:16")
+    if options["layout"] == "gameplay":
+        clip["facecam"] = _facecam(job, use_ai=False)
+    _set(job, clips=[clip], stage="Cutting the chosen range", progress=0.9)
+    render_one(job, clip, words)
+    if clip["status"] != "done":
+        raise RuntimeError(clip["error"])
+    _set(job, status="done", stage="Done", progress=1.0)
+
+
+def _visual_valorant_cuts(job, d, path, info):
+    options = job["options"]
+    start = options.get("range_start") or 0.0
+    end = min(info["duration"], options.get("range_end") or info["duration"])
+    if start >= end:
+        raise ValueError("The start timestamp is outside the video.")
+    _set(job, stage="Scanning the Valorant kill feed and round banners", progress=0.08)
+    cuts, note = valorant.find_cuts(path, start, end, options["min_len"], options["max_len"], options["max_clips"])
+    if not cuts:
+        _set(job, hud_note=note or "No kill-feed streak or round banner matched this range.", stage="Getting the audio")
+        return False
+    _set(job, hud_note="", source_path=str(path), **info)
+    if not job.get("thumb") and media.save_thumb(d, video=path):
+        _set(job, thumb=True)
+    face = _facecam(job, use_ai=False) if options["layout"] == "gameplay" else None
+    for index, clip in enumerate(cuts, 1):
+        clip.update(id=f"clip{index:02d}", style=options["style"], layout=options["layout"],
+                    captions=False, status="queued", version=0)
+        clip["aspect_ratio"] = options.get("aspect_ratio", "9:16")
+        if face:
+            clip["facecam"] = face
+    _set(job, clips=cuts, stage="Rendering Valorant previews", progress=0.6)
+    for index, clip in enumerate(cuts, 1):
+        render_one(job, clip, [])
+        _set(job, progress=0.6 + 0.39 * index / len(cuts))
+    if not any(clip["status"] == "done" for clip in cuts):
+        raise RuntimeError(cuts[0]["error"])
+    _set(job, status="done", stage="Done", progress=1.0)
+    return True
+
+
 def _run_job(job):
     import math
     from concurrent.futures import ThreadPoolExecutor
     d = Path(job["dir"])
     o = job["options"]
     src = job["source"]
+    if o.get("exact_cut"):
+        return _cut_range(job, d, src, o)
     # Which game this is: what the creator set, or what the title says. It decides the extra rules the AI
     # reads and the tags every post carries.
-    game = job.get("game") or ""
+    game = job.get("game") or ("valorant" if o.get("valorant_review") else "GTA 6" if o.get("gta_review") else "")
     if not game and job.get("creator"):
         try:
             game = (creators.get(job["creator"]) or {}).get("game") or ""
@@ -565,11 +752,18 @@ def _run_job(job):
     notes = []
     face = False       # where the webcam is in the source, found once; False means not looked for yet
     usage.set_context(job["creator"], job["title"] or src.get("name"))
-    resuming = bool(job.pop("resume", False)) and (d / "words.json").is_file()
+    resuming = bool(job.pop("resume", False)) and bool(job.get("done_blocks")) and (d / "words.json").is_file()
     if resuming:   # after a restart: keep the transcript parts, clips and AI answers already made, and carry on
         _set(job, status="running", stage="Picking up where it stopped", error=None)
     else:
         _set(job, status="running", stage="Getting the audio", progress=0.03, error=None, clips=[], ai={}, done_blocks=0)
+    if o.get("valorant_review") and src["type"] == "file" and not resuming:
+        path = Path(src["path"])
+        info = media.probe(path)
+        if info["duration"] > config.MAX_VIDEO_HOURS * 3600:
+            raise RuntimeError(f"That video is longer than {config.MAX_VIDEO_HOURS:g} hours, which is the limit.")
+        if _visual_valorant_cuts(job, d, path, info):
+            return
     if not transcribe.model_ready() and not transcribe.REMOTE:
         from . import fetch_model
         _set(job, stage="Getting the speech model (one time, about 480 MB)")
@@ -645,6 +839,15 @@ def _run_job(job):
         began[clip["id"]] = time.time()
         if src["type"] == "url" and (pieces or not whole_video()):
             _fetch_piece(job, clip, audio)
+        if clip.get("status") != "error" and job.get("creator"):
+            settings = creators.get(job["creator"]) or {}
+            if settings.get("visual_review"):
+                from . import vision_review
+                visual_source = clip.get("src") or job.get("source_path")
+                offset = clip.get("src_offset", 0)
+                clip["visual_review"] = vision_review.inspect_candidate(visual_source, clip["start"] - offset, clip["end"] - offset)
+                if clip["visual_review"].get("decision") == "reject":
+                    clip.update(status="error", error="Visual review flagged this moment: " + clip["visual_review"].get("reason", "Review the source."))
         if clip["status"] != "error" and clip.get("captions", True) and yt and yt[1].lower().startswith("en"):
             # The clip was found with YouTube's transcript. What is shown on screen comes from our own model,
             # run on just this clip: full punctuation, nothing blanked out, timings to the word.
@@ -741,14 +944,16 @@ def _run_job(job):
         model = ai.get("model") or model
         if ai.get("note"):
             notes.append(ai["note"])
-        if found and statics:
+        excluded = statics + [tuple(pair) for pair in job.get("recording_ad_breaks", [])]
+        if found and excluded:
             # A commercial or a "be right back" slate is not a clip. Any clip that sits mostly inside one
             # is dropped.
             keep = []
             for c in found:
                 a_s, b_s = c["start"] + shift, c["end"] + shift
                 inside = quality.static_overlap(a_s, b_s, statics)
-                if inside > 0.5 * max(1.0, b_s - a_s):
+                advert = quality.static_overlap(a_s, b_s, job.get("recording_ad_breaks", []))
+                if advert > 0 or inside > 0.5 * max(1.0, b_s - a_s):
                     notes.append(f"A clip from {round(a_s)}s was left out: it sat in an ad break or a static screen.")
                 else:
                     keep.append(c)
@@ -757,6 +962,7 @@ def _run_job(job):
             c.update(id=f"clip{len(job['clips']) + 1:02d}", start=round(c["start"] + shift, 2),
                      end=round(c["end"] + shift, 2), style=o["style"], layout=o["layout"],
                      captions=o.get("captions", True), status="queued", version=0)
+            c["aspect_ratio"] = o.get("aspect_ratio", "9:16")
             # Only the gameplay layout uses a webcam, so it is only looked for then, and only once: a
             # stream with no webcam is not looked for again on every clip of it.
             if o["layout"] == "gameplay" and face is False:
@@ -810,14 +1016,21 @@ def _worker(quick_only=False):
                 _q.done()
             continue
         token = ctx._uid.set(job["user"])  # everything this job does runs as its owner
+        clip = None
         try:
             if kind == "job":
                 _run_job(job)
             else:
                 clip = next(c for c in job["clips"] if c["id"] == cid)
                 words = []
-                if clip.get("captions", True):
-                    words = json.loads((Path(job["dir"]) / "words.json").read_text(encoding="utf-8"))
+                if clip.get("captions", True) or clip.get("auto_edit"):
+                    d = Path(job["dir"])
+                    if job["options"].get("exact_cut") or clip.get("hud_banner"):
+                        words = _range_words(Path(job["source_path"]), d, clip["start"], clip["end"])
+                        if job["options"].get("exact_cut"):
+                            (d / "words.json").write_text(json.dumps(words), encoding="utf-8")
+                    else:
+                        words = json.loads((d / "words.json").read_text(encoding="utf-8"))
                 render_one(job, clip, words)
         except Exception as e:  # noqa: BLE001
             (Path(job["dir"]) / "error.log").write_text(traceback.format_exc(), encoding="utf-8")
@@ -827,6 +1040,9 @@ def _worker(quick_only=False):
                         c.update(status="error", error="The video stopped before this clip was made.")
                 _set(job, status="error", error=safe.friendly(e), stage="Stopped")
                 creators.log(job["creator"], f"Video failed: {safe.friendly(e)[:200]}")
+            elif clip is not None and (job.get("options", {}).get("exact_cut") or clip.get("hud_banner")):
+                clip.update(status="error", error=safe.friendly(e))
+                save(job)
         finally:
             ctx._uid.reset(token)
             if kind == "job":

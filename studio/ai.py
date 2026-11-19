@@ -16,6 +16,7 @@ import json
 import os
 import re
 import threading
+import contextvars
 
 import httpx
 
@@ -31,6 +32,12 @@ PROVIDERS = {
     "anthropic": ("Claude", "https://api.anthropic.com/v1", "anthropic", "https://console.anthropic.com", ""),
     "ollama": ("Ollama (on this machine)", "http://127.0.0.1:11434/v1", "openai", "https://ollama.com", "llama3.1"),
     "custom": ("Custom (OpenAI-compatible)", "", "openai", "", ""),
+    "cloudflare": ("Cloudflare Workers AI", "", "openai", "https://dash.cloudflare.com/", "@cf/meta/llama-3.1-8b-instruct-fp8-fast"),
+    "nvidia": ("NVIDIA NIM", "https://integrate.api.nvidia.com/v1", "openai", "https://build.nvidia.com/settings/api-keys", ""),
+    "mistral": ("Mistral", "https://api.mistral.ai/v1", "openai", "https://console.mistral.ai/", "mistral-small-latest"),
+    "cerebras": ("Cerebras", "https://api.cerebras.ai/v1", "openai", "https://cloud.cerebras.ai/", "gpt-oss-120b"),
+    "sambanova": ("SambaNova", "https://api.sambanova.ai/v1", "openai", "https://cloud.sambanova.ai/apis", "Meta-Llama-3.3-70B-Instruct"),
+    "cohere": ("Cohere", "https://api.cohere.ai/compatibility/v1", "openai", "https://dashboard.cohere.com/api-keys", "command-a-03-2025"),
 }
 ALIASES = {"google": "gemini", "grok": "xai", "claude": "anthropic", "local": "ollama"}
 NO_KEY = {"ollama", "custom"}       # a model running on your own machine needs no key
@@ -38,6 +45,8 @@ NO_KEY = {"ollama", "custom"}       # a model running on your own machine needs 
 # ---------------------------------------------------------------- the settings in use
 _lock = threading.Lock()
 _saved = {"at": None, "data": {}}
+_route = contextvars.ContextVar("ai_route", default=None)
+_deadline = contextvars.ContextVar("ai_deadline", default=None)
 
 
 def _file():
@@ -62,6 +71,8 @@ def _from_dashboard() -> dict:
 
 def current() -> dict:
     """Provider, models, address and key: what the dashboard saved, or else what .env says."""
+    if _route.get() is not None:
+        return _route.get()
     d = _from_dashboard()
     p = str(d.get("provider") or config.AI_PROVIDER or "").strip().lower()
     return {"provider": ALIASES.get(p, p),
@@ -83,6 +94,8 @@ def key() -> str:
 
 
 def label() -> str:
+    if _route.get() is None and _from_dashboard().get("pool", {}).get("enabled"):
+        return "Automatic switching"
     return PROVIDERS.get(provider(), ("",))[0]
 
 
@@ -92,6 +105,9 @@ def base_url() -> str:
 
 
 def ready() -> bool:
+    if _route.get() is None and _from_dashboard().get("pool", {}).get("enabled"):
+        from . import ai_pool
+        return ai_pool.ready()
     c = current()
     return bool(c["provider"] in PROVIDERS and c["models"] and base_url() and (c["key"] or c["provider"] in NO_KEY))
 
@@ -100,11 +116,12 @@ def public() -> dict:
     """What the settings page may see. The key itself never leaves the server: only whether there is one, and
     its last four characters so the owner can tell which key it is."""
     c = current()
+    from . import ai_pool
     return {"provider": c["provider"], "models": c["models"], "base_url": c["base_url"], "has_key": bool(c["key"]),
             "key_hint": c["key"][-4:] if len(c["key"]) >= 12 else "", "ready": ready(), "label": label(),
             "saved_here": bool(_from_dashboard().get("provider")),
             "providers": [{"id": k, "label": v[0], "address": v[1], "needs_key": k not in NO_KEY, "key_url": v[3], "example": v[4]}
-                          for k, v in PROVIDERS.items()]}
+                          for k, v in PROVIDERS.items()], "pool": ai_pool.public()}
 
 
 def save(provider_id: str, model_ids, address: str = "", new_key=None) -> dict:
@@ -132,7 +149,7 @@ def save(provider_id: str, model_ids, address: str = "", new_key=None) -> dict:
     with _lock:
         f = _file()
         tmp = f.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"provider": p, "models": ms, "base_url": address, "key": k}), encoding="utf-8")
+        tmp.write_text(json.dumps({**_from_dashboard(), "provider": p, "models": ms, "base_url": address, "key": k}), encoding="utf-8")
         try:
             os.chmod(tmp, 0o600)        # the key is only for whoever runs the server
         except OSError:
@@ -180,7 +197,10 @@ def test() -> dict:
 
 
 class AIError(RuntimeError):
-    pass
+    def __init__(self, message, status=0, retry_after=0):
+        super().__init__(message)
+        self.status = status
+        self.retry_after = retry_after
 
 
 problem = {"text": "", "at": 0.0}       # why the AI last failed, for the dashboard; cleared when it answers again
@@ -214,7 +234,28 @@ def clear_problem():
 
 def _fail(r, model):
     text = r.text[:300].replace(key() or "\0", "<key>")
-    raise AIError(f"HTTP {r.status_code} {text}")
+    import email.utils
+    import time
+    value = getattr(r, "headers", {}).get("retry-after", "")
+    try:
+        retry_after = max(0, float(value))
+    except ValueError:
+        try:
+            retry_after = max(0, email.utils.parsedate_to_datetime(value).timestamp() - time.time())
+        except (ValueError, TypeError):
+            retry_after = 0
+    raise AIError(f"HTTP {r.status_code} {text}", r.status_code, retry_after)
+
+
+def _request_timeout(default):
+    import time
+    deadline = _deadline.get()
+    if deadline is None:
+        return default
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise httpx.TimeoutException("The AI request deadline was reached.")
+    return min(default, remaining)
 
 
 # ---------------------------------------------------------------- the schema, said in words for chat models
@@ -302,6 +343,13 @@ def call(model: str, prompt: str, schema: dict, timeout: float | None = None):
 
 
 def see(prompt: str, image: bytes, timeout: float | None = None) -> tuple[str, int, int]:
+    if _route.get() is None and _from_dashboard().get("pool", {}).get("enabled"):
+        from . import ai_pool
+        return ai_pool.vision(prompt, image, timeout)
+    return _see_one(prompt, image, timeout)
+
+
+def _see_one(prompt: str, image: bytes, timeout: float | None = None) -> tuple[str, int, int]:
     """Ask one model about one picture: (the answer as text, tokens in, tokens out).
 
     Nothing is broken by a service that cannot look at pictures, or a model that is only text: the answer
@@ -317,7 +365,7 @@ def see(prompt: str, image: bytes, timeout: float | None = None) -> tuple[str, i
             {"text": prompt},
             {"inline_data": {"mimeType": "image/jpeg", "data": b64}}]}]}
         r = httpx.post(f"{base_url()}/{model}:generateContent", json=body,
-                       headers={"x-goog-api-key": key()}, timeout=timeout or 120)
+                       headers={"x-goog-api-key": key()}, timeout=_request_timeout(timeout or 120))
         if r.status_code != 200:
             _fail(r, model)
         data = r.json()
@@ -329,7 +377,7 @@ def see(prompt: str, image: bytes, timeout: float | None = None) -> tuple[str, i
         body = {"model": model, "max_tokens": 300, "messages": [{"role": "user", "content": [
             {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": b64}},
             {"type": "text", "text": prompt}]}]}
-        r = httpx.post(f"{base_url()}/messages", json=body, timeout=timeout or 120,
+        r = httpx.post(f"{base_url()}/messages", json=body, timeout=_request_timeout(timeout or 120),
                        headers={"x-api-key": key(), "anthropic-version": "2023-06-01"})
         if r.status_code != 200:
             _fail(r, model)
@@ -341,7 +389,7 @@ def see(prompt: str, image: bytes, timeout: float | None = None) -> tuple[str, i
     body = {"model": model, "stream": False, "messages": [{"role": "user", "content": [
         {"type": "text", "text": prompt},
         {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + b64}}]}]}
-    r = httpx.post(f"{base_url()}/chat/completions", json=body, headers=headers, timeout=timeout or 120)
+    r = httpx.post(f"{base_url()}/chat/completions", json=body, headers=headers, timeout=_request_timeout(timeout or 120))
     if r.status_code != 200:
         _fail(r, model)
     data = _openai_body(r)
@@ -353,7 +401,7 @@ def see(prompt: str, image: bytes, timeout: float | None = None) -> tuple[str, i
 def _gemini(model, prompt, schema, timeout=None):
     body = {"contents": [{"role": "user", "parts": [{"text": prompt}]}],
             "generationConfig": {"temperature": 0.4, "responseMimeType": "application/json", "responseSchema": schema}}
-    r = httpx.post(f"{base_url()}/{model}:generateContent", json=body, headers={"x-goog-api-key": key()}, timeout=timeout or 120)
+    r = httpx.post(f"{base_url()}/{model}:generateContent", json=body, headers={"x-goog-api-key": key()}, timeout=_request_timeout(timeout or 120))
     if r.status_code != 200:
         _fail(r, model)
     data = r.json()
@@ -421,7 +469,7 @@ def _openai(model, prompt, schema, timeout=None):
     extras = [{"temperature": 0.4, "response_format": {"type": "json_object"}}, {"response_format": {"type": "json_object"}}, {}]
     r = None
     for extra in extras:
-        r = httpx.post(f"{base_url()}/chat/completions", json={**body, **extra}, headers=headers, timeout=timeout or 180)
+        r = httpx.post(f"{base_url()}/chat/completions", json={**body, **extra}, headers=headers, timeout=_request_timeout(timeout or 180))
         if r.status_code not in (400, 422):
             break
     if r.status_code != 200:
@@ -433,7 +481,7 @@ def _openai(model, prompt, schema, timeout=None):
 
 def _anthropic(model, prompt, schema, timeout=None):
     body = {"model": model, "max_tokens": 8192, "messages": [{"role": "user", "content": _wrapped(prompt, schema)}]}
-    r = httpx.post(f"{base_url()}/messages", json=body, timeout=timeout or 180,
+    r = httpx.post(f"{base_url()}/messages", json=body, timeout=_request_timeout(timeout or 180),
                    headers={"x-api-key": key(), "anthropic-version": "2023-06-01"})
     if r.status_code != 200:
         _fail(r, model)

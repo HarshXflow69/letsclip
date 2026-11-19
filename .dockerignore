@@ -4,6 +4,7 @@ data
 .claude
 .git
 tests
+outputs
 **/__pycache__
 *.bat
 *.md

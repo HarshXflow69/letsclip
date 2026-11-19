@@ -1,0 +1,32 @@
+# Free preview only: Render's free filesystem is ephemeral.
+services:
+  - type: web
+    name: letsclip
+    runtime: docker
+    plan: free
+    branch: main
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /healthz
+    envVars:
+      - key: PEAKCUT_HOST
+        value: 0.0.0.0
+      - key: PEAKCUT_PORT
+        value: "8765"
+      - key: PEAKCUT_PUBLIC_URL
+        sync: false
+      - key: PEAKCUT_ACCOUNTS
+        value: "1"
+      - key: PEAKCUT_DATA
+        value: /data
+      - key: PEAKCUT_JOB_WORKERS
+        value: "1"
+      - key: PEAKCUT_ASR_COPIES
+        value: "1"
+      - key: PEAKCUT_ASR_THREADS
+        value: "1"
+      - key: PEAKCUT_FETCH_MODEL
+        value: "0"
+      - key: PEAKCUT_UPDATE_CHECK
+        value: "0"
+      - key: PYTHONUNBUFFERED
+        value: "1"

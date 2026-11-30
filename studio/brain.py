@@ -184,9 +184,9 @@ def ask_ai(prompt, schema=None, purpose="AI call", timeout=None):
     """Try each model in order, with a couple of retries for rate limits and overloads.
     Returns (the answer, the model that gave it, tokens used) and notes the tokens in the usage record."""
     from . import ai_pool
+    usage.set_purpose(purpose)
     if ai_pool.enabled():
         out, model, sent, wrote = ai_pool.chat(prompt, schema or SCHEMA, timeout)
-        usage.record(sent, wrote, purpose)
         return out, model, sent + wrote
     if not config.ai_ready():
         raise RuntimeError("The AI is not set up on this server.")
@@ -195,10 +195,11 @@ def ask_ai(prompt, schema=None, purpose="AI call", timeout=None):
         for attempt in range(3):
             try:
                 out, sent, wrote = ai.call(model, prompt, schema or SCHEMA, timeout)
-                usage.record(sent, wrote, purpose)
+                usage.record(sent, wrote, purpose, model=model, provider=ai.label())
                 ai.clear_problem()
                 return out, model, sent + wrote
             except Exception as e:  # noqa: BLE001
+                usage.record(0, 0, purpose, model=model, provider=ai.label(), status="failed", error=ai.explain(e) or "AI request failed")
                 last = e
                 if "HTTP 429" in str(e) or "HTTP 5" in str(e):
                     time.sleep(4 * (attempt + 1))
@@ -405,8 +406,9 @@ def look_for_facecam(jpeg: bytes, timeout=None) -> dict:
         text, sent, wrote = ai.see(FACE_CAM, jpeg, timeout)
     except Exception:  # noqa: BLE001 - no picture is not a failure, the local search still runs
         return {"looked": False, "box": None}
-    if sent or wrote:
-        usage.record(sent, wrote, "Webcam: one frame")
+    from . import ai_pool
+    if (sent or wrote) and not ai_pool.enabled():
+        usage.record(sent, wrote, "Webcam: one frame", model=(ai.models() or [""])[0], provider=ai.label())
     m = _FACE_BOX.search(text or "")
     if m:
         x, y, w, h = (max(0.0, min(1.0, float(v) / 100.0)) for v in m.groups())

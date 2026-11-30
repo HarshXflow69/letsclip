@@ -33,6 +33,10 @@
   function applyPreferences() {
     const theme = preferences.theme === "system" ? (systemTheme.matches ? "dark" : "light") : preferences.theme;
     root.dataset.lcTheme = theme;
+    const toggle = document.querySelector("#lc-dark-switch");
+    if (toggle) toggle.checked = theme === "dark";
+    const fallback = document.querySelector("#lc-theme-fallback");
+    if (fallback) fallback.textContent = theme === "dark" ? "Light mode" : "Dark mode";
     root.dataset.lcReduced = String(preferences.reduced);
     root.style.setProperty("--lc-blur", `${preferences.blur}px`);
     root.style.setProperty("--lc-photo-blur", `${Math.max(8, preferences.blur)}px`);
@@ -123,7 +127,7 @@
         event.target.value = "";
         return;
       }
-      status.textContent = "Preparing background…";
+      status.textContent = "Preparing backgroundâ€¦";
       let bitmap;
       try {
         bitmap = await createImageBitmap(file);
@@ -170,7 +174,7 @@
       const query = input.value.trim().toLocaleLowerCase();
       const records = availableRecords();
       matches = records.filter(record => !query || `${record.title} ${record.detail || ""}`.toLocaleLowerCase().includes(query)).slice(0, 35);
-      results.innerHTML = matches.length ? matches.map((item, index) => `<button type="button" class="lc-search-result" data-lc-result="${index}"><b>${escapeHtml(item.title)}</b><span>${escapeHtml(item.kind)}${item.detail ? ` · ${escapeHtml(item.detail)}` : ""}</span></button>`).join("")
+      results.innerHTML = matches.length ? matches.map((item, index) => `<button type="button" class="lc-search-result" data-lc-result="${index}"><b>${escapeHtml(item.title)}</b><span>${escapeHtml(item.kind)}${item.detail ? ` Â· ${escapeHtml(item.detail)}` : ""}</span></button>`).join("")
         : `<p class="lc-search-empty">${query ? "No matches in your library." : "Your saved recordings and clips will appear here."}</p>`;
     }
     results.onclick = event => {
@@ -195,6 +199,13 @@
     update(); dialog.showModal(); input.focus();
   }
 
+  let themeTimer;
+  function toggleTheme(dark = root.dataset.lcTheme !== "dark") {
+    root.classList.add("lc-theme-changing");
+    clearTimeout(themeTimer);
+    savePreferences({...preferences, theme: dark ? "dark" : "light"});
+    themeTimer = setTimeout(() => root.classList.remove("lc-theme-changing"), 350);
+  }
   function installShellControls() {
     const topbar = document.querySelector(".topbar");
     if (topbar && !document.getElementById("lc-search-button")) {
@@ -206,6 +217,19 @@
       button.innerHTML = `${icon("search")}<span class="lc-search-label">Search your library</span><kbd>Ctrl K</kbd>`;
       button.onclick = openSearch;
       topbar.insertBefore(button, topbar.querySelector("#actions"));
+    }
+    if (topbar && !document.getElementById("lc-theme-control")) {
+      const control = document.createElement("div");
+      control.id = "lc-theme-control";
+      control.className = "lc-theme-toggle";
+      control.innerHTML = '<sl-switch id="lc-dark-switch" aria-label="Dark mode">Dark mode</sl-switch><button type="button" id="lc-theme-fallback">Dark mode</button>';
+      const toggle = control.querySelector("sl-switch");
+      const dark = root.dataset.lcTheme === "dark";
+      toggle.checked = dark;
+      if (dark) toggle.setAttribute("checked", "");
+      toggle.addEventListener("sl-change", () => toggleTheme(toggle.checked));
+      control.querySelector("button").onclick = () => toggleTheme();
+      topbar.insertBefore(control, topbar.querySelector("#actions"));
     }
     const foot = document.getElementById("foot");
     if (foot && !foot.querySelector(".lc-appearance-nav")) {

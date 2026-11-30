@@ -90,7 +90,7 @@ def install_fonts():
 
 
 LAYOUTS = {"blur": "Full frame + blurred fill", "zoom": "Zoomed in + blurred fill", "crop": "Fill the screen (centre crop)",
-           "gameplay": "Gameplay fills the screen, facecam in the corner", "fit": "Fit entire video (no crop)"}
+           "stack": "Facecam above full gameplay", "gameplay": "Gameplay fills the screen, facecam in the corner", "fit": "Fit entire video (no crop)"}
 
 
 def _ts(t):
@@ -125,8 +125,8 @@ def geometry(src_w, src_h, layout, canvas_h=H):
     H = canvas_h
     if layout == "fit":
         return layout, H, H * 0.15, H * 0.82
-    if src_h >= src_w and layout != "crop":
-        layout = "crop"  # already vertical or square: nothing to gain from a blurred fill
+    if src_h >= src_w and layout not in ("crop", "blur", "stack"):
+        layout = "crop"
     if layout == "blur":
         fg_h = min(H, int(round(W * src_h / src_w / 2)) * 2)
     elif layout == "zoom":
@@ -254,6 +254,17 @@ PIP_MARGIN = 26
 def _filter(layout, fg_h, facecam=None, size=None, crop_x=0.5, crop_y=0.5):
     W, H = size or (config.OUT_W, config.OUT_H)
     position = f":(iw-ow)*{crop_x:.4f}:(ih-oh)*{crop_y:.4f}"
+    if layout == "stack" and facecam:
+        fx, fy, fw, fh = (int(v) for v in facecam)
+        if fw > 8 and fh > 8:
+            cam_h = max(2, round(H * .32 / 2) * 2)
+            game_h = H - cam_h
+            return (f"[0:v]fps={config.OUT_FPS},split=2[game][cam];"
+                    f"[cam]crop={fw}:{fh}:{fx}:{fy},scale={W}:{cam_h}:force_original_aspect_ratio=increase,"
+                    f"crop={W}:{cam_h},setsar=1[top];"
+                    f"[game]scale={W}:{game_h}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+                    f"pad={W}:{game_h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1[bottom];"
+                    f"[top][bottom]vstack=inputs=2[v0];")
     if layout == "fit":
         return (f"[0:v]fps={config.OUT_FPS},scale={W}:{H}:force_original_aspect_ratio=decrease,"
                 f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1[v0];")
@@ -269,12 +280,14 @@ def _filter(layout, fg_h, facecam=None, size=None, crop_x=0.5, crop_y=0.5):
                     f"[b][p]overlay={W - PIP_W - PIP_MARGIN}:{PIP_MARGIN}[v0];")
     if layout == "crop" or (layout == "gameplay" and not facecam):
         return f"[0:v]fps={config.OUT_FPS},scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H}{position},setsar=1[v0];"
+    foreground = (f"[b]scale={W}:{H}:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1[fg];"
+                  if layout == "blur" else
+                  f"[b]scale={W}:{fg_h}:force_original_aspect_ratio=increase,crop={W}:{fg_h}{position},setsar=1[fg];")
     return (f"[0:v]fps={config.OUT_FPS},split=2[a][b];"
             f"[a]scale={max(2, round(W / 8) * 2)}:{max(2, round(H / 8) * 2)}:force_original_aspect_ratio=increase,"
             f"crop={max(2, round(W / 8) * 2)}:{max(2, round(H / 8) * 2)},boxblur=6:2,"
             f"scale={W}:{H},eq=brightness=-0.14:saturation=1.15[bg];"
-            f"[b]scale={W}:{fg_h}:force_original_aspect_ratio=increase,crop={W}:{fg_h}{position}[fg];"
-            f"[bg][fg]overlay=0:(H-h)/2,setsar=1[v0];")
+            + foreground + f"[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1[v0];")
 
 
 def _hook_y(layout, hook_y, facecam=None):
@@ -297,6 +310,18 @@ def render_clip(src: Path, out_dir: Path, name: str, clip: dict, words: list, sr
     canvas_h = round(W * size[1] / size[0])
     layout, fg_h, hook_y, cap_y = geometry(src_w, src_h, clip.get("layout", "blur"), canvas_h)
     face = clip.get("facecam")
+    if face:
+        try:
+            fx, fy, fw, fh = map(int, face)
+            face = [fx, fy, fw, fh] if fx >= 0 and fy >= 0 and fw > 8 and fh > 8 and fx + fw <= src_w and fy + fh <= src_h else None
+        except (TypeError, ValueError):
+            face = None
+    if layout == "stack":
+        if not face:
+            layout = "blur"
+            _, fg_h, hook_y, cap_y = geometry(src_w, src_h, "blur", canvas_h)
+        else:
+            hook_y, cap_y = canvas_h * .36, canvas_h * .85
     if layout == "gameplay" and not (face and len(face) == 4):
         layout = "crop"     # no webcam found: the game fills the screen, which is still the right shape
     hook_y = _hook_y(layout, hook_y * size[0] / W, face) * W / size[0]

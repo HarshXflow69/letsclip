@@ -1,4 +1,5 @@
 """Post queue: decides when each finished clip goes to which account, posts it, and tracks views."""
+import re
 import secrets
 import threading
 import time
@@ -52,6 +53,27 @@ def _mirror(p):
         jobs.save(job)
 
 
+UPLOAD_LIMIT_MESSAGE = "YouTube reported a channel upload limit. Automatic attempts are deferred for 24 hours; Retry once now can check earlier. This is an app cooldown, not a confirmed YouTube reset time. Your clip is saved."
+
+
+def _upload_cooldown(account_id):
+    return max((p.get("retry_after", 0) for p in _mine()
+                if p["account"] == account_id and p.get("error_reason") == "uploadLimitExceeded"), default=0)
+
+
+def _defer_for_upload_limit(p):
+    if p.pop("manual_retry_once", False):
+        p["manual_retry_active"] = True
+        return False
+    until = _upload_cooldown(p["account"])
+    if until <= time.time():
+        return False
+    p.update(status="scheduled", due_at=max(p["due_at"], until), error=UPLOAD_LIMIT_MESSAGE)
+    _save()
+    _mirror(p)
+    return True
+
+
 def _next_slot(account_id, gap_min, cap):
     """Earliest time that respects the gap between posts and the daily cap for this account."""
     mine = [p for p in _mine() if p["account"] == account_id and p["status"] in OPEN + ("posted",)]
@@ -75,7 +97,7 @@ def enqueue(job, clip, account_ids, now=False) -> list:
             if any(p["job"] == job["id"] and p["clip"] == clip["id"] and p["account"] == aid
                    and p["status"] in OPEN + ("posted",) for p in _mine()):
                 continue  # never post the same clip to the same account twice
-            due = time.time() if now else _next_slot(aid, c["post_gap_min"], c["daily_cap"])
+            due = max(_upload_cooldown(aid), time.time() if now else _next_slot(aid, c["post_gap_min"], c["daily_cap"]))
             p = {"id": secrets.token_hex(8), "user": ctx.uid(), "job": job["id"], "clip": clip["id"], "creator": job["creator"],
                  "account": aid, "account_name": acc["name"], "platform": acc["platform"], "status": "scheduled",
                  "due_at": due, "created": time.time(), "title": clip.get("title") or clip.get("hook") or "Clip",
@@ -108,7 +130,27 @@ def _caption(clip, creator):
     return "\n\n".join(x for x in (clip.get("description", ""), tags, creator.get("post_footer", "")) if x)
 
 
+def _platform_copy(clip, creator, platform):
+    from .post_text import caption_with_hashtags
+    drafts = clip.get("post_text") or {}
+    span = drafts.get("span")
+    if span and list(span) != [clip.get("start"), clip.get("end")]:
+        raise ValueError("The cut changed. Generate or save updated platform post text before posting.")
+    draft = drafts.get(platform) or {}
+    title = draft.get("title") or clip.get("title") or clip.get("hook") or "Clip"
+    field = "description" if platform == "youtube" else "caption"
+    text = draft.get(field) or clip.get("description", "")
+    footer = creator.get("post_footer", "")
+    if footer:
+        text += "\n\n" + footer
+    keywords = draft.get("keywords") or []
+    tags = clip.get("hashtags") or []
+    text = caption_with_hashtags(text, keywords, tags, platform)
+    return title, text, [tag.lstrip("#") for tag in re.findall(r"#\w+", text)]
+
+
 def _post(p):
+    manual_attempt = p.pop("manual_retry_active", False)
     job = jobs.get(p["job"])
     clip = next((c for c in job["clips"] if c["id"] == p["clip"]), None) if job else None
     acc = accounts.get(p["account"])
@@ -121,19 +163,38 @@ def _post(p):
         creator = creators.get(job["creator"]) or dict(creators.DEFAULTS, name="clips")
         title, cap = clip.get("title") or clip.get("hook") or "Clip", _caption(clip, creator)
         if acc["platform"] == "youtube":
-            rid, url = accounts.youtube_upload(acc, path, title, cap + "\n\n#Shorts", clip.get("hashtags", []), creator["privacy"])
+            title, cap, tags = _platform_copy(clip, creator, "youtube")
+            rid, url = accounts.youtube_upload(acc, path, title, cap, tags, creator["privacy"])
         elif acc["platform"] == "instagram":
-            rid, url = accounts.instagram_upload(acc, path, f"{title}\n\n{cap}", job["id"])
+            title, cap, _tags = _platform_copy(clip, creator, "instagram")
+            rid, url = accounts.instagram_upload(acc, path, cap, job["id"])
         elif acc["platform"] == "tiktok":
             rid, url = accounts.tiktok_upload(acc, path, f"{title}\n\n{cap}", creator["privacy"])
         else:
             raise RuntimeError("That kind of account is no longer supported.")
         p.update(status="posted", posted_at=time.time(), remote_id=rid, url=url, error=None)
+        if manual_attempt:
+            for prior in _mine():
+                if prior["account"] == p["account"] and prior.get("error_reason") == "uploadLimitExceeded":
+                    prior["retry_after"] = 0
+                    if prior["status"] == "failed":
+                        prior["error"] = "Previous attempt hit YouTube's limit. A later upload succeeded; this saved clip can be retried."
+                    _mirror(prior)
         creators.log(p["creator"], f"Posted to {acc['name']}: {title}")
     except Exception as e:  # noqa: BLE001
         p["tries"] += 1
+        if p.get("platform") == "youtube" and "uploadLimitExceeded" in str(e):
+            already_notified = _upload_cooldown(p["account"]) > time.time()
+            p.update(status="failed", error=UPLOAD_LIMIT_MESSAGE, error_reason="uploadLimitExceeded",
+                     retry_after=time.time() + 86400)
+            creators.log(p["creator"], f"YouTube upload limit on {p['account_name']}; retry after 24 hours.")
+            if not already_notified:
+                alerts.notify(f"YouTube upload limit on {p['account_name']}. Uploads paused for 24 hours. Your clips are saved.", kind="post")
+            _save()
+            _mirror(p)
+            return
         p["error"] = str(e)[-300:]
-        if p["tries"] < 3 and clip and acc:
+        if not manual_attempt and p["tries"] < 3 and clip and acc:
             p.update(status="scheduled", due_at=time.time() + 600)  # try again in 10 minutes
         else:
             p["status"] = "failed"
@@ -155,7 +216,10 @@ def _run():
                     with _lock:
                         if p["status"] != "scheduled":
                             continue
+                        if _defer_for_upload_limit(p):
+                            continue
                         p["status"] = "posting"
+                        _save()
                     _post(p)
             except Exception:  # noqa: BLE001
                 pass
@@ -199,11 +263,36 @@ def cancel(pid):
     _mirror(p)
 
 
+def retry_once(pid):
+    """Explicit one-shot upload probe; does not disable the account's automatic cooldown."""
+    with _lock:
+        p = next((p for p in _mine() if p["id"] == pid), None)
+        if not p or p.get("platform") != "youtube" or p["status"] not in ("failed", "scheduled"):
+            raise ValueError("Choose a waiting or failed YouTube post.")
+        if accounts.settings()["paused"]:
+            raise ValueError("Posting is paused. Resume posting before retrying.")
+        others = [q for q in _mine() if q["account"] == p["account"]]
+        last = max((q.get("manual_retry_at", 0) for q in others), default=0)
+        if last and time.time() - last < 300:
+            raise ValueError("Wait five minutes between manual checks for this channel.")
+        if any(q["id"] != pid and q["job"] == p["job"] and q["clip"] == p["clip"]
+               and q["status"] in OPEN + ("posted",) for q in others):
+            raise ValueError("Another copy of this clip is queued, uploading or posted. Use its queue entry instead.")
+        if p.get("manual_retry_once"):
+            raise ValueError("A manual attempt is already queued.")
+        p.update(status="scheduled", due_at=time.time(), manual_retry_once=True,
+                 manual_retry_at=time.time(), error=None)
+        _save()
+    _mirror(p)
+
+
 def retry(pid):
     with _lock:
         p = next((p for p in _mine() if p["id"] == pid), None)
         if not p or p["status"] not in ("failed", "cancelled"):
             raise ValueError("Only failed or cancelled posts can be retried.")
+        if _upload_cooldown(p["account"]) > time.time():
+            raise ValueError(UPLOAD_LIMIT_MESSAGE)
         p.update(status="scheduled", due_at=time.time(), tries=0, error=None)
         _save()
     _mirror(p)
@@ -265,6 +354,19 @@ def digest_text() -> str:
 def start():
     with _lock:
         for p in _posts:
+            if p.get("error_reason") == "uploadLimitExceeded" and p["status"] == "failed" and p.get("retry_after", 0) > time.time():
+                p["error"] = UPLOAD_LIMIT_MESSAGE
+                if p.get("user"):
+                    with ctx.as_user(p["user"]):
+                        _mirror(p)
+            if (p.get("platform") == "youtube" and not p.get("error_reason")
+                    and ("uploadLimitExceeded" in str(p.get("error"))
+                         or "exceeded the number of videos" in str(p.get("error")))):
+                p.update(status="failed", error=UPLOAD_LIMIT_MESSAGE, error_reason="uploadLimitExceeded",
+                         retry_after=time.time() + 86400)
+                if p.get("user"):
+                    with ctx.as_user(p["user"]):
+                        _mirror(p)
             if p["status"] == "posting":  # interrupted mid-upload last time
                 p.update(status="failed", error="The studio closed during this upload. Check the account, then retry.")
         _save()

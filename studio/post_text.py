@@ -27,6 +27,31 @@ def options(body):
     return context.strip(), language
 
 
+def caption_with_hashtags(text, keywords=(), fallback_tags=(), platform="instagram"):
+    """Use clip-specific draft tags, then grounded keywords; never claim trend verification."""
+    cap = 3 if platform == "youtube" else 5
+    limit = 5000 if platform == "youtube" else 2200
+    tags, seen = [], set()
+    candidates = re.findall(r"(?<!\w)#(\w+)", text, re.UNICODE) + list(keywords) + list(fallback_tags)
+    for candidate in candidates:
+        if not isinstance(candidate, str):
+            continue
+        tag = re.sub(r"[^\w]", "", candidate, flags=re.UNICODE)[:60]
+        key = tag.casefold()
+        if not tag or key in seen or key in {"viral", "fyp", "trending", "followforfollow"}:
+            continue
+        seen.add(key)
+        tags.append("#" + tag)
+        if len(tags) == cap:
+            break
+    body = re.sub(r"(?<!\w)#\w+", "", text, flags=re.UNICODE)
+    body = re.sub(r"[ \t]+", " ", body).strip()
+    suffix = " ".join(tags)
+    room = limit - (len(suffix) + 2 if suffix else 0)
+    body = body[:max(0, room)].rstrip()
+    return body + ("\n\n" + suffix if body and suffix else suffix)
+
+
 def clean(value):
     if not isinstance(value, dict):
         raise ValueError("The post text response was incomplete. Try again.")
@@ -134,6 +159,8 @@ An app mentioned in game dialogue is not proof of an app demo, tutorial, review,
     prompt += "\n<clip_evidence>\n" + json.dumps(evidence, ensure_ascii=False) + "\n</clip_evidence>"
     out, _model, _tokens = brain.ask_ai(prompt, SCHEMA, purpose="Platform post text", timeout=45)
     result = clean(out)
+    for platform, field in (("youtube", "description"), ("instagram", "caption")):
+        result[platform][field] = caption_with_hashtags(result[platform][field], result[platform]["keywords"], platform=platform)
     if not has_gta6 and re.search(r"\b(?:gta\s*(?:6|vi)|grand theft auto\s*(?:6|vi))\b", json.dumps(result), re.I):
         raise ValueError("The draft assumed GTA 6 without clip evidence. Confirm the game in Clip context and generate again.")
     searchable = json.dumps(result, ensure_ascii=False).casefold()

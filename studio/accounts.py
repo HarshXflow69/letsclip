@@ -382,10 +382,44 @@ def _instagram_finish(code: str) -> dict:
     return _instagram_save(long["access_token"])
 
 
+class InstagramConnectionError(ValueError):
+    """A credential-free diagnostic that may be shown in the connection form."""
+
+
+def _instagram_identity_response(response):
+    try:
+        data = response.json()
+    except ValueError:
+        raise InstagramConnectionError("Instagram returned an unreadable response. Try again shortly.") from None
+    error = data.get("error") if isinstance(data, dict) else None
+    if response.status_code >= 400 or error:
+        error = error if isinstance(error, dict) else {}
+        code = error.get("code")
+        suffix = f" (Meta code {code})" if isinstance(code, int) else ""
+        if code == 190:
+            message = "Meta rejected the token. It may be expired, revoked, or belong to a different login flow. Generate a fresh account token."
+        elif code in (10, 200):
+            message = "The token lacks access to this Instagram account. Check the tester invitation and granted permissions."
+        elif code == 100:
+            message = "This token does not support the Instagram account lookup used here. A Unified Login token may require a different account ID or API flow."
+        elif response.status_code == 429:
+            message = "Meta is rate limiting account checks. Wait before trying again."
+        else:
+            message = "Meta rejected the Instagram account check. Verify the token's account and login flow."
+        raise InstagramConnectionError(message + suffix)
+    if not isinstance(data, dict):
+        raise InstagramConnectionError("Instagram returned an unexpected account response.")
+    return data
+
+
 def _instagram_save(token: str) -> dict:
-    me = _check(httpx.get(f"{IG}/me", params={"fields": "user_id,username,account_type"},
-                          headers={"Authorization": f"Bearer {token}"}, timeout=30), "Reading the Instagram account").json()
+    me = _instagram_identity_response(httpx.get(f"{IG}/me", params={"fields": "user_id,username,account_type"},
+                          headers={"Authorization": f"Bearer {token}"}, timeout=30))
     kind = str(me.get("account_type") or "")
+    if not me.get("user_id") or not me.get("username") or not kind:
+        raise InstagramConnectionError("Meta did not return the required Instagram account fields. This token may use a different login flow.")
+    if kind.upper() not in ("BUSINESS", "MEDIA_CREATOR", "CREATOR"):
+        raise InstagramConnectionError("This Instagram account is not a Creator or Business account. Switch it to a professional account first.")
     acc = {"id": f"ig_{me['user_id']}", "platform": "instagram", "name": "@" + me["username"], "added": time.time(),
            "user_id": str(me["user_id"]), "token": token, "token_time": time.time(),
            "detail": {"BUSINESS": "Business account", "MEDIA_CREATOR": "Creator account"}.get(kind.upper(), "")}
@@ -393,12 +427,39 @@ def _instagram_save(token: str) -> dict:
     return acc
 
 
-def instagram_add(token: str) -> dict:
+def instagram_add(token: str, instagram_user_id: str = "") -> dict:
     """An account added with a token pasted from the Meta app dashboard (older way; Connect is the normal one)."""
-    return _instagram_save(token.strip())
+    try:
+        if instagram_user_id:
+            if not re.fullmatch(r"[0-9]{5,32}", instagram_user_id):
+                raise InstagramConnectionError("Enter the numeric Instagram account ID shown beneath your username in Meta.")
+            me = _instagram_identity_response(httpx.get(
+                f"https://graph.facebook.com/v27.0/{instagram_user_id}", params={"fields": "id,username"},
+                headers={"Authorization": f"Bearer {token.strip()}"}, timeout=30))
+            if str(me.get("id")) != instagram_user_id or not me.get("username"):
+                raise InstagramConnectionError("Meta did not confirm this Instagram account ID and username.")
+            acc = {"id": f"ig_{instagram_user_id}", "platform": "instagram", "name": "@" + me["username"],
+                   "added": time.time(), "user_id": instagram_user_id, "token": token.strip(),
+                   "token_time": time.time(), "api_flow": "unified", "detail": "Unified Login account"}
+            _put(acc)
+            return acc
+        return _instagram_save(token.strip())
+    except InstagramConnectionError:
+        raise
+    except httpx.RequestError:
+        raise InstagramConnectionError("Could not reach Instagram. Check the connection and try again.") from None
+    except (httpx.HTTPError, RuntimeError, KeyError, TypeError, ValueError):
+        # Provider responses may contain credentials; never return their raw text.
+        raise ValueError("Instagram could not validate this token and professional account.") from None
+
+
+def _ig_api(acc):
+    return "https://graph.facebook.com/v27.0" if acc.get("api_flow") == "unified" else IG
 
 
 def _ig_token(acc) -> str:
+    if acc.get("api_flow") == "unified":
+        return acc["token"]
     if time.time() - acc.get("token_time", 0) > 7 * 86400:  # tokens last 60 days; refresh weekly
         try:
             r = _check(httpx.get(f"{IG}/refresh_access_token", params={"grant_type": "ig_refresh_token"},
@@ -417,20 +478,20 @@ def instagram_upload(acc, path: Path, caption: str, job_id: str = ""):
     auth = {"Authorization": f"Bearer {token}"}
     uid = acc["user_id"]
     if config.PUBLIC_URL.startswith("https://") and job_id:
-        box = _check(httpx.post(f"{IG}/{uid}/media", data={"media_type": "REELS", "video_url": clip_link(job_id, path.name),
+        box = _check(httpx.post(f"{_ig_api(acc)}/{uid}/media", data={"media_type": "REELS", "video_url": clip_link(job_id, path.name),
                                                            "caption": caption[:2200], "share_to_feed": "true"},
                                 headers=auth, timeout=60), "Starting the Instagram post").json()
     else:
-        box = _check(httpx.post(f"{IG}/{uid}/media", data={"media_type": "REELS", "upload_type": "resumable",
+        box = _check(httpx.post(f"{_ig_api(acc)}/{uid}/media", data={"media_type": "REELS", "upload_type": "resumable",
                                                            "caption": caption[:2200], "share_to_feed": "true"},
                                 headers=auth, timeout=60), "Starting the Instagram upload").json()
         with path.open("rb") as f:
-            _check(httpx.post(f"{IG_UPLOAD}/{box['id']}", content=f.read(),
+            _check(httpx.post(f"{'https://rupload.facebook.com/ig-api-upload/v27.0' if acc.get('api_flow') == 'unified' else IG_UPLOAD}/{box['id']}", content=f.read(),
                               headers={"Authorization": f"OAuth {token}", "offset": "0",
                                        "file_size": str(path.stat().st_size)}, timeout=900),
                    "Uploading to Instagram (posting from a computer needs a public https address)")
     for _ in range(90):
-        st = _check(httpx.get(f"{IG}/{box['id']}", params={"fields": "status_code,status"}, headers=auth, timeout=30),
+        st = _check(httpx.get(f"{_ig_api(acc)}/{box['id']}", params={"fields": "status_code,status"}, headers=auth, timeout=30),
                     "Checking the Instagram upload").json()
         if st.get("status_code") in ("FINISHED", "PUBLISHED"):
             break
@@ -439,18 +500,18 @@ def instagram_upload(acc, path: Path, caption: str, job_id: str = ""):
         time.sleep(6)
     else:
         raise RuntimeError("Instagram took too long to process the video.")
-    pub = _check(httpx.post(f"{IG}/{uid}/media_publish", data={"creation_id": box["id"]}, headers=auth, timeout=60),
+    pub = _check(httpx.post(f"{_ig_api(acc)}/{uid}/media_publish", data={"creation_id": box["id"]}, headers=auth, timeout=60),
                  "Publishing on Instagram").json()
     link = ""
     try:
-        link = httpx.get(f"{IG}/{pub['id']}", params={"fields": "permalink"}, headers=auth, timeout=30).json().get("permalink", "")
+        link = httpx.get(f"{_ig_api(acc)}/{pub['id']}", params={"fields": "permalink"}, headers=auth, timeout=30).json().get("permalink", "")
     except Exception:  # noqa: BLE001
         pass
     return pub["id"], link
 
 
 def instagram_views(acc, media_id: str):
-    r = httpx.get(f"{IG}/{media_id}/insights", params={"metric": "views"},
+    r = httpx.get(f"{_ig_api(acc)}/{media_id}/insights", params={"metric": "views"},
                   headers={"Authorization": f"Bearer {_ig_token(acc)}"}, timeout=30)
     if r.status_code != 200:
         return None

@@ -107,7 +107,7 @@ _by_user: dict = {}                       # user -> {job id: job}: listing one p
 _lock = threading.RLock()
 on_clip_ready: list = []   # callbacks (job, clip), run once when a clip first finishes
 
-DEFAULTS = {"max_clips": 6, "min_len": 15, "max_len": 60, "style": "bounce", "layout": "blur", "quality": 720,
+DEFAULTS = {"max_clips": 6, "min_len": 15, "max_len": 60, "style": "bounce", "layout": "blur", "quality": 1080,
             "range_start": None, "range_end": None, "captions": True, "exact_cut": False,
             "valorant_review": False, "gta_review": False, "aspect_ratio": "9:16"}
 
@@ -433,6 +433,16 @@ def request_render(jid, cid, changes: dict):
             if not math.isfinite(value) or not 0 <= value <= 1:
                 raise ValueError("Crop positions must be between 0 and 1.")
             new[field] = value
+    if "facecam" in changes:
+        box = changes["facecam"]
+        if box is not None and (not isinstance(box, list) or len(box) != 4 or any(type(v) not in (int,float) or not math.isfinite(v) for v in box)):
+            raise ValueError("Facecam must contain four pixel coordinates.")
+        if box is not None:
+            x,y,w,h = box
+            if min(x,y) < 0 or min(w,h) <= 8 or x+w > job["width"] or y+h > job["height"]:
+                raise ValueError("Facecam crop must stay inside the source frame.")
+            box = [int(v) for v in box]
+        new["facecam"] = box
     if "audio_normalize" in changes:
         if not isinstance(changes["audio_normalize"], bool):
             raise ValueError("Normalize audio must be on or off.")
@@ -468,6 +478,10 @@ def render_one(job, clip, words):
         src = Path(clip["src"]) if clip.get("src") else Path(job["source_path"])
         if not clip.get("src"):
             clip["end"] = min(clip["end"], job["duration"])
+        if clip.get("layout") == "stack" and not clip.get("facecam"):
+            box = facecam.detect(src)
+            if box and box.get("conf") == "high":
+                clip["facecam"] = [box[k] for k in ("x","y","w","h")]
         local = dict(clip, start=clip["start"] - off, end=clip["end"] - off, hook=roman.to_roman(clip.get("hook") or ""))
         if clip.get("keep_ranges"):
             local["keep_ranges"] = [[a - off, b - off] for a, b in clip["keep_ranges"]]
@@ -508,7 +522,7 @@ def _caption_words(job, clip, words, off):
     else:
         raw = [w for w in words if clip["start"] - 1 <= w["s"] <= clip["end"] + 1]
         try:
-            usage.set_context(job.get("creator"), job.get("title") or "")
+            usage.set_context(job.get("creator"), job.get("title") or "", clip.get("id"))
             raw = brain.english_captions(raw, job.get("lang") or "", job.get("title") or "",
                                          youtube_english=lambda: _english_part(job, clip))
             clip.update(fixed_words=raw, fixed_for=span)
@@ -688,7 +702,7 @@ def _cut_range(job, d, src, options):
             "style": options["style"], "layout": options["layout"], "captions": options["captions"],
             "status": "queued", "version": 0}
     clip["aspect_ratio"] = options.get("aspect_ratio", "9:16")
-    if options["layout"] == "gameplay":
+    if options["layout"] in ("gameplay", "stack"):
         clip["facecam"] = _facecam(job, use_ai=False)
     _set(job, clips=[clip], stage="Cutting the chosen range", progress=0.9)
     render_one(job, clip, words)
@@ -711,7 +725,7 @@ def _visual_valorant_cuts(job, d, path, info):
     _set(job, hud_note="", source_path=str(path), **info)
     if not job.get("thumb") and media.save_thumb(d, video=path):
         _set(job, thumb=True)
-    face = _facecam(job, use_ai=False) if options["layout"] == "gameplay" else None
+    face = _facecam(job, use_ai=False) if options["layout"] in ("gameplay", "stack") else None
     for index, clip in enumerate(cuts, 1):
         clip.update(id=f"clip{index:02d}", style=options["style"], layout=options["layout"],
                     captions=False, status="queued", version=0)
@@ -965,7 +979,7 @@ def _run_job(job):
             c["aspect_ratio"] = o.get("aspect_ratio", "9:16")
             # Only the gameplay layout uses a webcam, so it is only looked for then, and only once: a
             # stream with no webcam is not looked for again on every clip of it.
-            if o["layout"] == "gameplay" and face is False:
+            if o["layout"] in ("gameplay", "stack") and face is False:
                 face = _facecam(job)
             if face:
                 c["facecam"] = face

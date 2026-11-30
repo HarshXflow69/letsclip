@@ -1,0 +1,10 @@
+{
+  "dependencies": {
+    "@shoelace-style/shoelace": "2.20.1",
+    "esbuild": "0.28.2"
+  },
+  "private": true,
+  "scripts": {
+    "build": "esbuild theme-entry.js --bundle --minify --format=iife --outfile=../web/letsclip-components.js"
+  }
+}

@@ -14,18 +14,27 @@ _where = threading.local()
 _brief: dict = {}    # user -> (when, summary). Dropped the moment they make another AI call.
 
 
-def set_context(creator=None, where=None):
+def set_context(creator=None, where=None, clip_id=None):
     """Which creator and video the AI calls on this thread are for, until changed."""
-    _where.creator, _where.where = creator, where
+    _where.creator, _where.where, _where.clip_id = creator, where, clip_id
 
 
-def record(tokens_in: int, tokens_out: int, purpose: str):
+def set_purpose(purpose):
+    _where.purpose = purpose
+
+
+def purpose():
+    return getattr(_where, "purpose", "AI call")
+
+
+def record(tokens_in: int, tokens_out: int, purpose: str, model="", provider="", status="success", error=""):
     uid = ctx.uid_or_none()
     if not uid:
         return
     with db.engine.begin() as c:
         c.execute(db.usage.insert().values(user_id=uid, t=time.time(), tokens_in=max(0, int(tokens_in)),
-                                           tokens_out=max(0, int(tokens_out)), purpose=purpose[:60],
+                                           tokens_out=max(0, int(tokens_out)), purpose=purpose[:60], model=str(model)[:200], provider=str(provider)[:80],
+                                           status=status, error=str(error)[:300], clip_id=getattr(_where,"clip_id",None),
                                            creator=getattr(_where, "creator", None),
                                            place=(getattr(_where, "where", None) or "")[:200]))
     _brief.pop(uid, None)
@@ -88,7 +97,9 @@ def summary(creator_names: dict) -> dict:
                 daily[_day(r[0])][0] += int(r[1]) + int(r[2])
                 daily[_day(r[0])][1] += 1
         recent = [{"t": r._mapping["t"], "tokens": int(r.tokens_in) + int(r.tokens_out), "purpose": r.purpose, "where": r.place,
-                   "creator_name": creator_names.get(r.creator, "") if r.creator else ""}
+                   "creator_name": creator_names.get(r.creator, "") if r.creator else "",
+                   "model": r.model or "Unknown (older record)", "provider": r.provider or "",
+                   "status": r.status or "success", "error": r.error or "", "clip_id": r.clip_id or ""}
                   for r in c.execute(sa.select(db.usage).where(u.user_id == uid).order_by(u.t.desc()).limit(60))]
     return {**brief(), "calls_total": int(totals[0]), "tokens_total": int(totals[1]),
             "daily": [{"day": d, "tokens": daily[d][0], "calls": daily[d][1]} for d in days],

@@ -349,10 +349,17 @@ def _run(prompt, schema=None, image=None, timeout=None, only=None, test_kind=Non
             _store_state()
             if test_kind:
                 _record_test(route, test_kind, started, True)
+            if not test_kind:
+                from . import usage
+                usage.record(sent, wrote, usage.purpose(), model=route["model"], provider=route["provider"])
             ai.clear_problem()
             return out, sent, wrote, route["model"]
         except Exception as error:
-            errors.append(route["name"] + ": " + _failure(route, error))
+            message = _failure(route, error)
+            if not test_kind:
+                from . import usage
+                usage.record(0, 0, usage.purpose(), model=route["model"], provider=route["provider"], status="failed", error=message)
+            errors.append(route["name"] + ": " + message)
             if test_kind:
                 _record_test(route, test_kind, started, False)
         finally:

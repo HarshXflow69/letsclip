@@ -55,6 +55,11 @@ usage = sa.Table(                                                             # 
     sa.Column("purpose", sa.String(60), nullable=False),
     sa.Column("creator", sa.String(80)),
     sa.Column("place", sa.String(200)),
+    sa.Column("model", sa.String(200)),
+    sa.Column("provider", sa.String(80)),
+    sa.Column("status", sa.String(20)),
+    sa.Column("error", sa.String(300)),
+    sa.Column("clip_id", sa.String(80)),
     sa.Index("usage_user_t", "user_id", "t"),
 )
 
@@ -114,6 +119,11 @@ admin_log = sa.Table(                                                         # 
 
 def init():
     meta.create_all(engine)
+    columns = {column["name"] for column in sa.inspect(engine).get_columns("usage")}
+    with engine.begin() as connection:
+        for name, length in (("model",200),("provider",80),("status",20),("error",300),("clip_id",80)):
+            if name not in columns:
+                connection.execute(sa.text(f'ALTER TABLE usage ADD COLUMN {name} VARCHAR({length})'))
 
 
 def now() -> float:

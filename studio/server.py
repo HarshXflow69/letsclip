@@ -998,6 +998,7 @@ def generate_post_text(jid: str, cid: str, body: dict = Body(default={})):
     try:
         context, language = post_text.options(body)
         span = [clip["start"], clip["end"]]
+        usage.set_context(job.get("creator"), job.get("title") or "", clip.get("id"))
         result = post_text.generate(job, dict(clip), context, language)
     except ValueError as error:
         raise HTTPException(400, str(error))
@@ -1528,6 +1529,24 @@ def list_accounts():
     return accounts.list_accounts()
 
 
+@app.post("/api/accounts/instagram/token")
+def connect_instagram_token(body: dict = Body(...)):
+    _throttle("igtoken:" + ctx.uid(), 6, 60)
+    token = body.get("token")
+    if not isinstance(token, str) or not 20 <= len(token.strip()) <= 8192 or any(c.isspace() for c in token.strip()):
+        raise HTTPException(400, "Paste the complete Instagram access token, without spaces.")
+    try:
+        instagram_user_id = body.get("instagram_user_id", "")
+        if not isinstance(instagram_user_id, str):
+            raise ValueError("Invalid Instagram account ID")
+        acc = accounts.instagram_add(token, instagram_user_id.strip())
+    except accounts.InstagramConnectionError as exc:
+        raise HTTPException(400, str(exc)) from None
+    except ValueError:
+        raise HTTPException(400, "Instagram could not validate this token. Check its account, permissions and expiry. This connector requires an Instagram Login-compatible token.") from None
+    return {"id": acc["id"], "platform": acc["platform"], "name": acc["name"], "detail": acc.get("detail", "")}
+
+
 @app.delete("/api/accounts/{aid}")
 def remove_account(aid: str):
     accounts.remove(aid)
@@ -1666,7 +1685,7 @@ def add_posts(body: dict = Body(...)):
 @app.post("/api/posts/{pid}/{action}")
 def post_action(pid: str, action: str):
     try:
-        {"cancel": posting.cancel, "retry": posting.retry}[action](pid)
+        {"cancel": posting.cancel, "retry": posting.retry, "retry-once": posting.retry_once}[action](pid)
     except KeyError:
         raise HTTPException(404)
     except ValueError as e:

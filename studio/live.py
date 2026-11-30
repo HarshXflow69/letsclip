@@ -64,14 +64,12 @@ class _Quiet:
     def error(self, m): pass
 
 
-def resolve(url: str, height=720) -> dict:
+def resolve(url: str, height=1080) -> dict:
     """Ask yt-dlp for the stream's playable address. Raises NotLive if the channel is offline."""
     import yt_dlp
     opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "logger": _Quiet(),
             "socket_timeout": 10, "retries": 2,
-            "format": "b[height<=720]/bv*[height<=720]+ba/b"}
-    if height == 1080:
-        opts["format"] = "bv*[height<=1080]+ba/b[height<=1080]/b"
+            "format": media._video_format(height)}
     if media.is_youtube(url) and media.youtube_paused():
         raise NotLive(media.YT_BLOCKED)
     try:
@@ -115,7 +113,7 @@ class Session:
         self.job, self.settings = job, settings
         self.dir = Path(job["dir"])
         self.keep_recording = job.get("keep_recording", False)
-        self.recording_height = job.get("recording_height", 720)
+        self.recording_height = job.get("recording_height", 1080)
         self.next_disk_check = 0.0
         self.archive_bytes = 0
         self.buf = self.dir / "buffer"
@@ -974,7 +972,7 @@ def start_session(creator: dict, url=None) -> dict:
                       creator=creator["id"], kind="live")
     job.update(status="live", stage="Connecting to the stream",
                keep_recording=creator.get("keep_recording", False),
-               recording_height=1080 if creator.get("live_auto_edit") else 720)
+               recording_height=1080)
     jobs.save(job)
     Session(job, creator).start()
     return job
